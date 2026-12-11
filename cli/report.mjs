@@ -6,6 +6,7 @@ import { dataDir, load, loadAll, stats, dayKey, bucket, estimateDayCost } from '
 import { conversationKey, compact, percentage, money, duration, countdown, cacheRate, cleanText } from './metrics.mjs';
 import { displayWidth, truncate, groupQuotas, quotaCode } from './render.mjs';
 import { savedLanguage, TRIGGERS, toAscii, asciiGlyphs } from './common.mjs';
+import { inspectConversationTranscript, analyzeQuotaPace, mergeModelStats } from './analytics.mjs';
 
 let _pricing = null;
 function getPricing() {
@@ -31,6 +32,8 @@ const words = {
     conversations: 'Conv.', daily: '14 days', trend: '14d trend', peak: 'peak', models: 'Models · 7 days', quota: 'Quota', weekWindow: 'week', disabled: 'Unavailable',
     now: 'just now', minutes: n => `${n}m ago`, hours: n => `${n}h ago`, days: n => `${n}d ago`,
     routing: 'Model routing', calls: n => `${n} calls`, callUnit: 'x', path: 'Path',
+    compactions: n => `${n} compactions`, composition: 'Mix', user: 'User', assistant: 'Reply', tool: 'Tool', system: 'Sys',
+    subagents: 'Subagents', hourly: '24h dist', paceComfortable: 'Comfortable', paceTight: 'Tight', paceEarly: 'Runs out', fullEst: 'full',
     footer: `${TRIGGERS.join(' · ')}  answered locally, no model call or quota` },
   'zh-CN': { title: '用量详情', current: '当前会话', recent: '最近会话',
     none: '暂无用量记录；状态栏看到第一次回复后开始统计。',
@@ -42,6 +45,8 @@ const words = {
     conversations: '会话', daily: '近 14 天', trend: '14日趋势', peak: '峰', models: '模型 · 近 7 天', quota: '额度', weekWindow: '周', disabled: '不可用',
     now: '刚刚', minutes: n => `${n} 分钟前`, hours: n => `${n} 小时前`, days: n => `${n} 天前`,
     routing: '模型路由', calls: n => `当前会话 · 共 ${n} 次调用`, callUnit: '次', path: '轨迹',
+    compactions: n => `${n} 次压缩`, composition: '构成', user: '用户', assistant: '回复', tool: '工具', system: '系统',
+    subagents: '子代理', hourly: '24h时段', paceComfortable: '宽裕', paceTight: '偏紧', paceEarly: '提前用尽', fullEst: '满额',
     footer: `${TRIGGERS.join(' · ')}  本地响应，不调用模型、不消耗额度` },
   'zh-TW': { title: '用量詳情', current: '目前對話', recent: '最近對話',
     none: '尚無用量紀錄；狀態列看到第一次回覆後開始統計。',
@@ -53,6 +58,8 @@ const words = {
     conversations: '對話', daily: '近 14 天', trend: '14日趨勢', peak: '峰', models: '模型 · 近 7 天', quota: '配額', weekWindow: '週', disabled: '無法使用',
     now: '剛剛', minutes: n => `${n} 分鐘前`, hours: n => `${n} 小時前`, days: n => `${n} 天前`,
     routing: '模型路由', calls: n => `目前對話 · 共 ${n} 次呼叫`, callUnit: '次', path: '軌跡',
+    compactions: n => `${n} 次壓縮`, composition: '構成', user: '用戶', assistant: '回覆', tool: '工具', system: '系統',
+    subagents: '子代理', hourly: '24h時段', paceComfortable: '寬裕', paceTight: '偏緊', paceEarly: '提前用盡', fullEst: '滿額',
     footer: `${TRIGGERS.join(' · ')}  本機回應，不呼叫模型、不消耗配額` },
 };
 
@@ -134,8 +141,11 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
     const pricing = getPricing();
     const minDay = dayKey(now - (maxDays - 1) * DAY);
     const maxDay = dayKey(now);
+    const weekMinDay = dayKey(now - 6 * DAY);
     const cutoffMs = now - maxDays * DAY;
     const days = {};
+    const hourly = new Array(24).fill(0);
+    const familyEvents = [];
     let currentConv = currentId ? { uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0, requests: 0 } : null;
     const candidates = [];
     for (const id of readdirSync(brainDir)) {
@@ -180,8 +190,12 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
           currentConv.cost += usd;
           currentConv.requests += 1;
         }
+        if (day >= weekMinDay && day <= maxDay) {
+          hourly[new Date(ts).getHours()] += total;
+          familyEvents.push({ ts, family: pricing ? pricing.quotaFamily(rawModel) : null, tokens: total, cost: usd });
+        }
         if (day < minDay || day > maxDay) continue;
-        const slot = days[day] ||= { uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0, requests: 0, convs: new Set(), models: {} };
+        const slot = days[day] ||= { uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, cost: 0, requests: 0, convs: new Set(), models: {}, modelStats: {} };
         slot.uncached += uncached;
         slot.cacheRead += cacheRead;
         slot.cacheWrite += cacheWrite;
@@ -192,10 +206,15 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
         slot.convs.add(id);
         const label = formatRoutedModel(rawModel, pricing);
         slot.models[label] = (slot.models[label] || 0) + total;
+        const ms = slot.modelStats[rawModel] ||= { tokens: 0, cacheRead: 0, cacheBase: 0, cost: 0 };
+        ms.tokens += total;
+        ms.cacheRead += cacheRead;
+        ms.cacheBase += uncached + cacheRead + cacheWrite;
+        ms.cost += usd;
       }
     }
     if (!Object.keys(days).length && !currentConv?.requests) return null;
-    return { days, currentConv };
+    return { days, currentConv, hourly, familyEvents };
   } catch {
     return null;
   }
@@ -206,6 +225,7 @@ function aggregateTranscriptDays(daysMap, now, spanDays) {
   let uncached = 0, cacheRead = 0, cacheWrite = 0, output = 0, total = 0, estCost = 0, requests = 0;
   const convs = new Set();
   const models = {};
+  const modelStats = {};
   for (const [day, entry] of Object.entries(daysMap || {})) {
     if (day < from || day > to) continue;
     uncached += entry.uncached;
@@ -219,8 +239,15 @@ function aggregateTranscriptDays(daysMap, now, spanDays) {
     for (const [model, value] of Object.entries(entry.models || {})) {
       models[model] = (models[model] || 0) + value;
     }
+    for (const [rawModel, value] of Object.entries(entry.modelStats || {})) {
+      const ms = modelStats[rawModel] ||= { tokens: 0, cacheRead: 0, cacheBase: 0, cost: 0 };
+      ms.tokens += value.tokens || 0;
+      ms.cacheRead += value.cacheRead || 0;
+      ms.cacheBase += value.cacheBase || 0;
+      ms.cost += value.cost || 0;
+    }
   }
-  return { input: uncached, output, total, cacheRead, cacheWrite, cacheBase: uncached + cacheRead + cacheWrite, cost: 0, estCost, requests, conversations: convs.size, models };
+  return { input: uncached, output, total, cacheRead, cacheWrite, cacheBase: uncached + cacheRead + cacheWrite, cost: 0, estCost, requests, conversations: convs.size, models, modelStats };
 }
 
 export function readTranscriptRouting(transcriptPath) {
@@ -253,7 +280,7 @@ export function readTranscriptRouting(transcriptPath) {
   }
 }
 
-export function buildReport({ records, current = null, isCurrent = false, now = Date.now(), routing = null, transcriptUsage = null }) {
+export function buildReport({ records, current = null, isCurrent = false, now = Date.now(), routing = null, transcriptUsage = null, conversationAnalysis = null }) {
   const summary = current ? stats(current, now) : null;
   const quotaSource = current?.quotas ? current : records.find(record => record.quotas);
   const tDays = transcriptUsage?.days && Object.keys(transcriptUsage.days).length ? transcriptUsage.days : null;
@@ -275,6 +302,7 @@ export function buildReport({ records, current = null, isCurrent = false, now = 
     now, isCurrent, hasData: records.length > 0 || !!current || !!tDays,
     source: tDays ? 'transcript' : 'ledger',
     currentTranscript: transcriptUsage?.currentConv || null,
+    conversationAnalysis,
     conversation: current && {
       model: current.model, totals: current.totals, context: current.context, genMs: current.genMs,
       observed: current.observed, requestRate: current.request ? cacheRate(current.request) : null,
@@ -284,7 +312,12 @@ export function buildReport({ records, current = null, isCurrent = false, now = 
     routing,
     ranges,
     daily: dailySeries,
+    hourly: transcriptUsage?.hourly || null,
+    mergedModels: tDays ? mergeModelStats(ranges.week.modelStats, getPricing()) : null,
     quotas: quotaSource?.quotas || null, quotaModel: quotaSource?.modelId || quotaSource?.model || null,
+    quotaPace: (quotaSource?.quotas && transcriptUsage?.familyEvents)
+      ? analyzeQuotaPace(quotaSource.quotas, transcriptUsage.familyEvents, { now })
+      : null,
   };
 }
 
@@ -293,7 +326,7 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
   const c = (text, code = 39, bold = false) => color ? `\x1b[${bold ? '1;' : ''}${code}m${text}\x1b[0m` : text;
   const dim = text => color ? `\x1b[2m${text}\x1b[0m` : text;
   const pad = (text, width) => text + ' '.repeat(Math.max(0, width - displayWidth(text.replace(/\x1b\[[\d;]*m/g, ''))));
-  const row = (label, value) => `  ${pad(label, 9)}${value}`;
+  const row = (label, value) => `  ${pad(label, 10)}${value}`;
   const ago = time => {
     const minutes = Math.floor((report.now - time) / 60000);
     return minutes < 1 ? w.now : minutes < 60 ? w.minutes(minutes) : minutes < 1440 ? w.hours(Math.floor(minutes / 60)) : w.days(Math.floor(minutes / 1440));
@@ -338,7 +371,17 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
     if (convCost) lines.push(row(w.cost, c(money(convCost, convCostEst), 33)));
     const context = conversation.context || {};
     if (context.usedPercentage !== null && context.usedPercentage !== undefined) {
-      lines.push(row(w.context, `${percentage(context.usedPercentage)}${context.capacity ? dim(` · ${w.capacity} ${compact(context.capacity)}`) : ''}`));
+      const compCount = report.conversationAnalysis?.compactions || 0;
+      const compBadge = compCount > 0 ? dim(` · ${ascii ? '[C]' : '🗜'} ${w.compactions(compCount)}`) : '';
+      lines.push(row(w.context, `${percentage(context.usedPercentage)}${context.capacity ? dim(` · ${w.capacity} ${compact(context.capacity)}`) : ''}${compBadge}`));
+    }
+    const comp = report.conversationAnalysis?.composition;
+    if (comp) {
+      lines.push(row(w.composition, `${w.user} ${percentage(comp.userPct, 0)} · ${w.assistant} ${percentage(comp.assistantPct, 0)} · ${w.tool} ${percentage(comp.toolPct, 0)} · ${w.system} ${percentage(comp.systemPct, 0)}`));
+    }
+    const subs = report.conversationAnalysis?.subagents;
+    if (subs?.count > 0) {
+      lines.push(row(w.subagents, `+${subs.count} · ↑${compact(subs.uncached)} ↓${compact(subs.output)} · ${w.withCache} ${compact(subs.total)}${subs.cost > 0 ? ` · ${money(subs.cost, true)}` : ''}`));
     }
     const hasTurnData = entry => !!(entry && (entry.input > 0 || entry.output > 0 || entry.requests > 0));
     const activeTurn = hasTurnData(conversation.turn) ? conversation.turn : null;
@@ -361,13 +404,29 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
     const peak = Math.max(0, ...report.daily);
     const meta = peak > 0 ? dim(`  ${mmdd(report.now - 13 * DAY)}${ascii ? '-' : '–'}${mmdd(report.now)} · ${w.peak} ${compact(peak)}`) : '';
     lines.push(`  ${pad(w.trend, 10)}${c(sparkline(report.daily, ascii, { sqrt: true }), 36)}${meta}`);
-    const models = Object.entries(report.ranges.week.models).sort((a, b) => b[1] - a[1]).slice(0, 4);
-    const all = models.reduce((sum, [, value]) => sum + value, 0);
-    if (models.length && all > 0) {
+    if (report.hourly?.some(v => v > 0)) {
+      lines.push(`  ${pad(w.hourly, 10)}${c(sparkline(report.hourly, ascii, { sqrt: true }), 36)}${dim(`  00${ascii ? '-' : '–'}23`)}`);
+    }
+    if (report.mergedModels?.length) {
       lines.push('', c(w.models, 39, true));
-      for (const [model, value] of models) {
-        const share = value / all * 100, filled = Math.round(share / 10);
-        lines.push(`  ${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(share, 0)}`);
+      lines.push(dim(`  ${pad('', 23)}${pad(w.tokens, 8)}${pad(w.cache, 7)}${w.cost}`));
+      for (const m of report.mergedModels) {
+        const filled = Math.min(10, Math.max(0, Math.round(m.share / 10)));
+        const costLabel = m.cost > 0 ? c(money(m.cost, true), 33) : '--';
+        lines.push(`  ${pad(truncate(m.name, 22), 23)}${pad(c(compact(m.tokens), 39, true), 8)}${pad(c(percentage(m.cacheRate, 0), 35), 7)}${pad(costLabel, 9)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(m.share, 0)}`);
+        if (m.tiers.length > 1) {
+          lines.push(dim(`    ${m.tiers.slice(0, 4).map(t => `${t.tier} ${percentage(t.share, 0)}`).join(' · ')}`));
+        }
+      }
+    } else {
+      const models = Object.entries(report.ranges.week.models).sort((a, b) => b[1] - a[1]).slice(0, 4);
+      const all = models.reduce((sum, [, value]) => sum + value, 0);
+      if (models.length && all > 0) {
+        lines.push('', c(w.models, 39, true));
+        for (const [model, value] of models) {
+          const share = value / all * 100, filled = Math.round(share / 10);
+          lines.push(`  ${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(share, 0)}`);
+        }
       }
     }
   }
@@ -396,15 +455,34 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
   }
 
   if (report.quotas?.items?.length) {
+    const formatEta = sec => {
+      if (sec === null || sec === undefined || !Number.isFinite(sec)) return '';
+      if (sec < 60) return ' <1m';
+      if (sec < 3540) return ` ~${Math.ceil(sec / 60)}m`;
+      if (sec < 84600) return ` ~${Math.max(1, Math.round(sec / 3600))}h`;
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      return h > 0 ? ` ~${d}d${h}h` : ` ~${d}d`;
+    };
     lines.push('', c(w.quota, 39, true) + dim(` · ${ago(report.quotas.savedAt)}`));
     for (const group of groupQuotas(report.quotas.items.map(item => ({ ...item, resetInSeconds: null })), report.quotaModel, w.weekWindow).slice(0, 4)) {
+      const fullItems = [];
       const windows = group.windows.map(quota => {
         const reset = quota.disabled ? null : countdown(quota, report.now);
         const code = quota.disabled ? 39 : quotaCode(quota.remaining);
         const value = quota.disabled ? w.disabled : percentage(quota.remaining);
-        return `${quota.window ? quota.window + ' ' : ''}${c(value, code, true)}${!quota.disabled && quota.remaining !== null && quota.remaining < 30 ? c(' !', code, true) : ''}${reset ? dim(` ↻${reset}`) : ''}`;
+        const p = report.quotaPace?.[quota.bucketId];
+        let badge = '';
+        if (p?.status === 'comfortable') badge = ` ${c(`[${w.paceComfortable}]`, 32)}`;
+        else if (p?.status === 'tight') badge = ` ${c(`[${w.paceTight}]`, 33)}`;
+        else if (p?.status === 'early') badge = ` ${c(`[${w.paceEarly}${formatEta(p.exhaustInSeconds)}]`, 31)}`;
+        if (p?.estimatedFullTokens) {
+          fullItems.push(`${quota.window ? quota.window + ' ' : ''}${w.fullEst} ≈${compact(p.estimatedFullTokens)}${p.estimatedFullUsd ? ` / ${money(p.estimatedFullUsd, true)}` : ''}`);
+        }
+        return `${quota.window ? quota.window + ' ' : ''}${c(value, code, true)}${!quota.disabled && quota.remaining !== null && quota.remaining < 30 ? c(' !', code, true) : ''}${reset ? dim(` ↻${reset}`) : ''}${badge}`;
       });
       lines.push(`  ${pad(c(group.name, group.code, true), 12)}${windows.join(dim(' · '))}`);
+      if (fullItems.length) lines.push(dim(`    ${fullItems.join(' · ')}`));
     }
   }
   lines.push('', dim(w.footer));
@@ -419,6 +497,7 @@ export async function usageText({ conversationId = null, transcriptPath = null, 
   const routing = readTranscriptRouting(transcriptPath);
   const resolvedBrain = brainDir || brainDirFromTranscript(transcriptPath);
   const transcriptUsage = resolvedBrain ? readLocalTranscriptUsage(resolvedBrain, { now, currentId: conversationId }) : null;
-  const report = buildReport({ records, current, isCurrent: !!key, now, routing, transcriptUsage });
+  const conversationAnalysis = resolvedBrain && conversationId ? inspectConversationTranscript(resolvedBrain, conversationId) : null;
+  const report = buildReport({ records, current, isCurrent: !!key, now, routing, transcriptUsage, conversationAnalysis });
   return renderReport(report, { language: language || await savedLanguage() || 'en', color, ascii });
 }

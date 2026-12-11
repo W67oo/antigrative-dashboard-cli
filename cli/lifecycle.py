@@ -1,6 +1,7 @@
 """Independent, reversible CLI statusLine installation. No desktop mutation."""
 import json
 import base64
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -9,13 +10,17 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from contextlib import contextmanager
 
 NAME = 'antigrative-dashboard-cli'
 HOOK_NAME = 'antigrative-dashboard-usage'
 LANGUAGES = ('en', 'zh-CN', 'zh-TW')
-RUNTIME_FILES = ('cli/common.mjs', 'cli/hook.mjs', 'cli/ledger.mjs', 'cli/metrics.mjs', 'cli/render.mjs',
-                 'cli/report.mjs', 'cli/samples.mjs', 'cli/statusline.mjs', 'cli/usage.mjs',
+RUNTIME_FILES = ('cli/analytics.mjs', 'cli/common.mjs', 'cli/hook.mjs', 'cli/html-report.mjs',
+                 'cli/ledger.mjs', 'cli/metrics.mjs', 'cli/render.mjs', 'cli/report.mjs',
+                 'cli/samples.mjs', 'cli/statusline.mjs', 'cli/usage.mjs',
                  'compat/platform.mjs', 'compat/preferences.mjs', 'compat/pricing.cjs')
 # A .cmd path agy can pass to `cmd /c` unquoted: no spaces or CMD metacharacters.
 SAFE_CMD_PATH = re.compile(r'^[A-Za-z]:\\[^\s"%!^&|<>()]*$')
@@ -322,3 +327,186 @@ def clean(home, max_age_seconds=0):
             removed += 1
     print(f'Cleaned {removed} stale temporary file(s) from {display_path(conv_dir)}.')
     return removed
+
+
+FORK_COMMIT_URL = 'https://api.github.com/repos/W67oo/antigrative-dashboard-cli/commits/main'
+UPSTREAM_RELEASE_URL = 'https://api.github.com/repos/ATtacK030130/antigrative-dashboard/releases/latest'
+
+
+def _fetch_json(url):
+    req = urllib.request.Request(url, headers={
+        'User-Agent': NAME,
+        'Accept': 'application/vnd.github+json',
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _download_file(url, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={'User-Agent': NAME})
+    fd, temporary = tempfile.mkstemp(prefix=dest.name + '.', suffix='.tmp', dir=dest.parent)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, os.fdopen(fd, 'wb') as stream:
+            shutil.copyfileobj(resp, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, dest)
+    except Exception:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+
+
+def update(source_dir, home, source='fork', apply=False, force=False):
+    source_dir = Path(source_dir).resolve()
+    pkg = read(source_dir / 'package.json')
+    local_version = pkg.get('version', 'unknown')
+
+    local_commit = None
+    if (source_dir / '.git').exists():
+        try:
+            res = subprocess.run(
+                ['git', '-C', str(source_dir), 'rev-parse', '--short', 'HEAD'],
+                capture_output=True, text=True, check=True,
+            )
+            local_commit = res.stdout.strip() or None
+        except (OSError, subprocess.CalledProcessError):
+            local_commit = None
+
+    fork_data = None
+    try:
+        fork_data = _fetch_json(FORK_COMMIT_URL)
+    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
+        if apply and source == 'fork':
+            raise RuntimeError(f'Failed to query fork updates from GitHub: {error}') from error
+        print(f'Warning: could not query fork updates ({error})', file=os.sys.stderr)
+
+    upstream_data = None
+    try:
+        upstream_data = _fetch_json(UPSTREAM_RELEASE_URL)
+    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
+        if apply and source == 'upstream':
+            raise RuntimeError(f'Failed to query upstream releases from GitHub: {error}') from error
+        print(f'Warning: could not query upstream releases ({error})', file=os.sys.stderr)
+
+    local_label = f'{local_version} ({local_commit})' if local_commit else f'{local_version} (no git HEAD)'
+    print(f'Local: {local_label}')
+
+    if isinstance(fork_data, dict):
+        fork_sha = (fork_data.get('sha') or 'unknown')[:7]
+        commit_info = fork_data.get('commit') or {}
+        fork_date = (commit_info.get('committer') or {}).get('date') or 'unknown'
+        raw_msg = commit_info.get('message') or ''
+        fork_msg = raw_msg.splitlines()[0] if raw_msg.splitlines() else ''
+        print(f'Fork (W67oo/antigrative-dashboard-cli): {fork_sha} ({fork_date}) {fork_msg}'.rstrip())
+    else:
+        print('Fork (W67oo/antigrative-dashboard-cli): unavailable')
+
+    tag = 'unknown'
+    zip_asset = None
+    sha_asset = None
+    if isinstance(upstream_data, dict):
+        tag = upstream_data.get('tag_name') or 'unknown'
+        published_at = upstream_data.get('published_at') or 'unknown'
+        assets = upstream_data.get('assets') or []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = asset.get('name') or ''
+            if name.endswith('.zip') and zip_asset is None:
+                zip_asset = asset
+            elif name.endswith('.sha256') and sha_asset is None:
+                sha_asset = asset
+        print(f'Upstream (ATtacK030130/antigrative-dashboard): {tag} ({published_at})')
+    else:
+        print('Upstream (ATtacK030130/antigrative-dashboard): unavailable')
+
+    if not apply:
+        return 0
+
+    _, settings, _, _ = paths(home)
+    hooks_file = hooks_path(home)
+    cur_cmd = (read(settings).get('statusLine') or {}).get('command', '')
+    lang = None
+    lang_match = re.search(r'--language\s+(en|zh-CN|zh-TW)\b', cur_cmd)
+    if lang_match:
+        lang = lang_match.group(1)
+    details = '--details' in cur_cmd
+    hook = HOOK_NAME in read(hooks_file)
+
+    if source == 'fork':
+        if not (source_dir / '.git').exists():
+            raise RuntimeError('Local source directory is not a git clone of W67oo/antigrative-dashboard-cli.')
+        status_res = subprocess.run(
+            ['git', '-C', str(source_dir), 'status', '--porcelain'],
+            capture_output=True, text=True, check=True,
+        )
+        if status_res.stdout.strip() and not force:
+            raise RuntimeError('Local repository has uncommitted changes; commit/stash or pass --force.')
+        subprocess.run(['git', '-C', str(source_dir), 'pull', '--ff-only', 'origin', 'main'], check=True)
+        install(source_dir, home, language=lang, hook=hook, details=details)
+        print('Updated CLI adapter from fork and re-deployed to runtime.')
+        return 0
+
+    if not force:
+        raise RuntimeError(
+            'Upstream ZIP does not include local CLI enhancements (pricing, routing, analytics, Termux fix). '
+            'Pass --force to download upstream release into a sibling directory without overwriting local fork.'
+        )
+
+    if not zip_asset or not zip_asset.get('browser_download_url'):
+        raise RuntimeError('Upstream release does not include a downloadable ZIP asset.')
+    ver = tag.lstrip('v')
+    if not ver or tag == 'unknown':
+        raise RuntimeError('Upstream release tag_name is missing.')
+
+    zip_name = zip_asset.get('name') or f'antigrative-dashboard-{ver}.zip'
+    zip_dest = source_dir.parent / zip_name
+    try:
+        _download_file(zip_asset['browser_download_url'], zip_dest)
+    except (OSError, urllib.error.URLError) as error:
+        raise RuntimeError(f'Failed to download upstream ZIP: {error}') from error
+
+    expected_hashes = []
+    if sha_asset and sha_asset.get('browser_download_url'):
+        sha_name = sha_asset.get('name') or f'{zip_name}.sha256'
+        sha_dest = source_dir.parent / sha_name
+        try:
+            _download_file(sha_asset['browser_download_url'], sha_dest)
+        except (OSError, urllib.error.URLError) as error:
+            raise RuntimeError(f'Failed to download upstream SHA256 file: {error}') from error
+        tokens = sha_dest.read_text(encoding='utf-8').strip().split()
+        if tokens:
+            expected_hashes.append(tokens[0].lower())
+
+    asset_digest = zip_asset.get('digest')
+    if isinstance(asset_digest, str) and asset_digest.strip():
+        digest_hex = asset_digest.split(':', 1)[-1].strip().lower()
+        if digest_hex:
+            expected_hashes.append(digest_hex)
+
+    if not expected_hashes:
+        raise RuntimeError('Upstream release did not provide a SHA256 checksum; refusing to extract.')
+
+    actual_sha = hashlib.sha256(zip_dest.read_bytes()).hexdigest().lower()
+    if any(expected != actual_sha for expected in expected_hashes):
+        raise RuntimeError(
+            f'SHA256 verification failed for {zip_dest.name}: expected {expected_hashes[0]}, got {actual_sha}.'
+        )
+
+    extract_dir = source_dir.parent / f'antigrative-dashboard-{ver}'
+    if extract_dir.resolve() == source_dir.resolve():
+        raise RuntimeError(f'Refusing to extract upstream release over active source directory: {display_path(extract_dir)}')
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extract_root = extract_dir.resolve()
+    with zipfile.ZipFile(zip_dest, 'r') as archive:
+        for member in archive.infolist():
+            member_path = (extract_root / member.filename).resolve()
+            if member_path != extract_root and extract_root not in member_path.parents:
+                raise RuntimeError(f'Refusing unsafe path in upstream ZIP: {member.filename}')
+        archive.extractall(extract_root)
+
+    print(f'Extracted upstream release {tag} to: {display_path(extract_dir)}')
+    return 0

@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { normalize, conversationKey } from '../metrics.mjs';
 import { update, stats, load, save, dayKey, cleanupStaleTmp } from '../ledger.mjs';
 import { buildReport, renderReport, sparkline, usageText, readLocalTranscriptUsage, latestTranscriptInBrain } from '../report.mjs';
+import { inspectConversationTranscript, analyzeQuotaPace, mergeModelStats } from '../analytics.mjs';
+import { renderHtmlReport } from '../html-report.mjs';
 import { isUsageTrigger, fromCli, asciiGlyphs, toAscii } from '../common.mjs';
 import { render, displayWidth } from '../render.mjs';
 import { previewPayload, previewStats } from '../samples.mjs';
@@ -249,6 +251,91 @@ test('cleanupStaleTmp, empty-turn lastTurn preservation, Claude cacheWrite billi
     assert.ok(latest && (latest.id === 'conv-new' || latest.id === 'conv-old'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(brain, { recursive: true, force: true });
+  }
+});
+
+test('desktop-parity analytics: subagent aggregation, compactions, composition, quota pace, merged models, 24h dist, and HTML export', () => {
+  const brain = mkdtempSync(join(tmpdir(), 'pulse-analytics-'));
+  try {
+    const rootId = '11111111-1111-4111-8111-111111111111';
+    const childId = '22222222-2222-4222-8222-222222222222';
+    const grandId = '33333333-3333-4333-8333-333333333333';
+    for (const id of [rootId, childId, grandId]) {
+      mkdirSync(join(brain, id, '.system_generated', 'logs'), { recursive: true });
+    }
+    const now = Date.parse('2026-12-12T10:00:00Z');
+    writeFileSync(join(brain, rootId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ type: 'USER_INPUT', content: 'A'.repeat(100) }),
+      JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'S'.repeat(100) }),
+      JSON.stringify({ type: 'CHECKPOINT', content: '# Resuming from a compaction\nsummary' }),
+      JSON.stringify({ type: 'GENERIC', content: `Created the following subagent:\n{"conversationId":"${childId}"}` }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-12T08:00:00Z', model: 'gemini-4-neon-high', input_tokens: 100000, cache_read_tokens: 900000, output_tokens: 20000, content: 'R'.repeat(200), thinking: 'T'.repeat(200) }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-12T09:00:00Z', model: 'gemini-4-neon-medium', input_tokens: 100000, cache_read_tokens: 900000, output_tokens: 20000, content: 'R'.repeat(100) }),
+    ].join('\n'));
+    writeFileSync(join(brain, childId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ type: 'GENERIC', content: `Created the following subagent:\n{"conversationId":"${grandId}"}` }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-12T08:15:00Z', model: 'gemini-4-hydrogen-high', input_tokens: 50000, cache_read_tokens: 150000, output_tokens: 10000 }),
+    ].join('\n'));
+    writeFileSync(join(brain, grandId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ type: 'GENERIC', content: `Created the following subagent:\n{"conversationId":"${rootId}"}` }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-12T08:30:00Z', model: 'gemini-4-hydrogen-high', input_tokens: 20000, cache_read_tokens: 80000, output_tokens: 5000 }),
+    ].join('\n'));
+
+    const analysis = inspectConversationTranscript(brain, rootId);
+    assert.equal(analysis.compactions, 1);
+    assert.ok(analysis.composition && analysis.composition.totalChars > 0);
+    assert.equal(analysis.subagents.count, 2);
+    assert.equal(analysis.subagents.requests, 2);
+    assert.equal(analysis.subagents.uncached, 70000);
+    assert.equal(analysis.subagents.output, 15000);
+
+    const tu = readLocalTranscriptUsage(brain, { now, currentId: rootId });
+    assert.ok(tu.hourly.some(v => v > 0));
+    assert.ok(tu.familyEvents.length === 4);
+
+    // 5h quota: 2h elapsed (40%), 60% used -> projected 1.5 -> early (~1.33h)
+    const quotas = {
+      savedAt: now,
+      items: [
+        { id: 'gemini-5h', bucketId: 'gemini-5h', disabled: false, remaining: 40, resetTime: now + 3 * 3600000 },
+        { id: 'gemini-weekly', bucketId: 'gemini-weekly', disabled: false, remaining: 90, resetTime: now + 6 * 86400000 },
+      ],
+    };
+    const pace = analyzeQuotaPace(quotas, tu.familyEvents, { now });
+    assert.equal(pace['gemini-5h'].status, 'early');
+    assert.ok(pace['gemini-5h'].exhaustInSeconds > 4000 && pace['gemini-5h'].exhaustInSeconds < 5500);
+    assert.ok(pace['gemini-5h'].estimatedFullTokens > 0);
+    assert.equal(pace['gemini-weekly'].status, 'comfortable');
+
+    const rec = simulate([[0, payload('idle', 0, 0)], [1000, payload('working', 9000, 1000, usage(3000, 1000, 6000))], [2000, payload('idle', 9000, 1000, usage(3000, 1000, 6000))]], now - 60000);
+    rec.quotas = quotas;
+    const report = buildReport({ records: [rec], current: rec, isCurrent: true, now, transcriptUsage: tu, conversationAnalysis: analysis });
+    assert.ok(report.mergedModels.length >= 2);
+    const neon = report.mergedModels.find(m => /Neon/i.test(m.name));
+    assert.ok(neon && neon.tiers.length === 2);
+
+    const rendered = renderReport(report, { language: 'zh-CN' });
+    assert.match(rendered, /🗜 1 次压缩/);
+    assert.match(rendered, /构成\s+用户/);
+    assert.match(rendered, /子代理\s+\+2 · ↑70K ↓15K/);
+    assert.match(rendered, /24h时段/);
+    assert.match(rendered, /Gemini 4 Neon/);
+    assert.match(rendered, /提前用尽/);
+    assert.match(rendered, /满额/);
+
+    const ascii = renderReport(report, { language: 'zh-CN', ascii: true });
+    assert.doesNotMatch(ascii, /[█░▁-▇·●↑↓≈↻─…🗜–]/);
+    assert.match(ascii, /\[C\] 1 次压缩/);
+
+    // Verify HTML report rendering and XSS escaping.
+    report.conversation.model = '<script>alert(1)</script>';
+    const html = renderHtmlReport(report, { language: 'zh-CN' });
+    assert.match(html, /^<!doctype html>/i);
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.match(html, /Antigrative Dashboard/);
+  } finally {
     rmSync(brain, { recursive: true, force: true });
   }
 });

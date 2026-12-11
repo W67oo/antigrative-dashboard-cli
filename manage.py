@@ -36,6 +36,14 @@ def main():
     p = sub.add_parser('usage-cli', help='Print CLI usage details (same as #usage inside agy)')
     p.add_argument('--watch', action='store_true')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
+    p.add_argument('--html', nargs='?', const='__default__', help='Export a standalone HTML dashboard report')
+
+    p = sub.add_parser('update-cli', help='Check for updates or update CLI adapter from fork/upstream')
+    group = p.add_mutually_exclusive_group()
+    group.add_argument('--check', action='store_true', help='Check latest fork and upstream versions (default)')
+    group.add_argument('--apply', action='store_true', help='Pull latest fork updates and reinstall CLI runtime')
+    p.add_argument('--source', choices=('fork', 'upstream'), default='fork', help='Update source (default: fork)')
+    p.add_argument('--force', action='store_true', help='Allow downloading upstream ZIP or pulling with dirty tree')
 
     args = parser.parse_args()
     try:
@@ -44,6 +52,10 @@ def main():
             if not node:
                 raise RuntimeError('Node.js 20+ is required on PATH.')
             extra = (['--watch'] if args.watch else []) + (['--language', args.language] if args.language else [])
+            if args.html is not None:
+                extra.append('--html')
+                if args.html != '__default__':
+                    extra.append(args.html)
             try:
                 return subprocess.call([node, str(SOURCE / 'cli' / 'usage.mjs'), *extra])
             except KeyboardInterrupt:
@@ -80,6 +92,8 @@ def main():
             cli.uninstall(HOME)
         elif args.action == 'clean-cli':
             cli.clean(HOME)
+        elif args.action == 'update-cli':
+            return cli.update(SOURCE, HOME, source=args.source, apply=args.apply, force=args.force)
         else:
             cli.status(HOME)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

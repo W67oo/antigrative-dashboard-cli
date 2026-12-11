@@ -10,18 +10,19 @@ Standalone **CLI-only** export of **Antigrative Dashboard** for **Antigravity CL
 ## Enhancements on top of upstream `v0.9.25`
 
 1. **Pure CLI distribution**: Includes only `cli/`, required `compat/` modules (`platform.mjs`, `preferences.mjs`, `pricing.cjs`, `platform_paths.py`), `docs/CLI.md`, and a dedicated CLI-only `manage.py`.
-2. **Accurate transcript-backed statistics & 14-day trend (`cli/report.mjs`, `cli/usage.mjs`)**:
-   - Scans up to 200 most recently modified `transcript.jsonl` files (sorted by `mtimeMs`) to reconcile token counts (`uncached + cacheRead + cacheWrite + output`), per-routed-model USD cost estimation via `compat/pricing.cjs` (including Claude cache-write billing), and unified `usage-cli` / `#usage` metrics.
-   - Adds a full `14 days` (`近 14 天`) summary row and a square-root scaled `14d trend` (`14日趋势`) sparkline with date range and peak annotation.
-   - Reads only `model`, `type`, `source`, `created_at`, and token counts from `transcript.jsonl` to display per-conversation model routing & switch trajectory (never prompt/message text).
-3. **Status line & ledger fixes (`cli/ledger.mjs`, `cli/metrics.mjs`, `cli/render.mjs`, `cli/statusline.mjs`)**:
-   - Opportunistically cleans stale `.tmp` orphan ledger files (`cleanupStaleTmp`) left behind by killed processes, plus an explicit `clean-cli` subcommand.
+2. **Desktop-parity analytics & transcript engine (`cli/analytics.mjs`, `cli/report.mjs`, `cli/usage.mjs`)**:
+   - **Quota pace forecast & full-window reference**: Estimates burn-rate outlook (`Comfortable` / `Tight` / `Runs out`), depletion ETA, and full-window token/USD reference (`≈ full`) per quota window.
+   - **Recursive subagent aggregation**: Traces child/grandchild subagent conversations via `transcript.jsonl` to aggregate descendant token/cache/cost totals alongside the main conversation.
+   - **Context compactions & composition**: Counts `🗜` context compactions and breaks down context mix (`User / Reply / Tool / System`) without storing prompt text.
+   - **Merged-tier model table & 24h distribution**: Groups multi-tier models (e.g. `Gemini 4 Neon` across `High`/`Medium`/`XHigh`) with per-model cache rate, estimated USD cost, share bar, tier split, and 24-hour activity sparkline (`00–23`).
+   - **14-day stats & model routing**: Scans up to 200 most recent `transcript.jsonl` files (sorted by `mtimeMs`, billing Claude `cache_creation_tokens`), adds a `14 days` summary row, square-root scaled `14d trend` with date range & peak, and per-conversation model routing trajectory.
+3. **Standalone HTML Dashboard (`cli/html-report.mjs`, `manage.py usage-cli --html`)**:
+   - Generates a self-contained, mobile-friendly dark-mode HTML dashboard with KPI cards, 14-day & 24-hour bar charts, merged model table, quota pace cards, context composition bar, and routing trajectory.
+4. **Status line, ledger & updater fixes (`cli/ledger.mjs`, `cli/metrics.mjs`, `cli/render.mjs`, `cli/statusline.mjs`, `cli/lifecycle.py`, `manage.py`)**:
+   - Opportunistically cleans stale `.tmp` orphan ledger files (`cleanupStaleTmp`), plus `manage.py clean-cli` and `manage.py config-cli`.
    - Preserves the last non-empty `lastTurn` when an empty `working → idle` cycle occurs.
-   - Supports all official `agent_state` values (`reviewing`, `authenticating`, `error`), `cacheRateMode` (`avg` / `latest`), `barHidden` (`speed` / `cache`), and `--details` badges (`cycle_mode`, `sandbox`, running `subagents`, `task_count`).
-4. **`--details`, `config-cli`, and Windows `.cmd` shim (`manage.py`, `cli/lifecycle.py`)**:
-   - `python3 manage.py install-cli --details` enables the extra detail row (and keeps lightweight `.cmd` shims on safe Windows paths).
-   - `python3 manage.py config-cli --language zh-CN --cache-mode latest` updates shared `AntigravityPulse/preferences.json`.
-   - `python3 manage.py clean-cli` removes stale `*.tmp` files from the local ledger directory.
+   - Supports all official `agent_state` values (`reviewing`, `authenticating`, `error`), `cacheRateMode` (`avg` / `latest`), `barHidden` (`speed` / `cache`), `--details` badges (`cycle_mode`, `sandbox`, running `subagents`, `task_count`), and Windows `.cmd` shims with `--details`.
+   - Adds `manage.py update-cli [--check | --apply] [--source fork|upstream]` to check or pull updates cleanly.
 5. **Isolated `#usage` / `##` multi-color + white base text**: `cli/hook.mjs` enables native multi-color rendering (`colorEnabled()`) and wraps base foreground text with isolated white ANSI (`HOOK_BASE_COLOR = '37'`) so `agy`'s `errorMessage` wrapper does not turn the report red.
 6. **Android Termux Python 3.14 compatibility**: `compat/platform_paths.py` accepts `sys.platform == 'android'` alongside `linux`.
 
@@ -40,15 +41,22 @@ node cli/statusline.mjs --preview --language zh-CN --details --no-color
 # Install & enable CLI status line + #usage hook
 python3 manage.py install-cli --language zh-CN --details
 
-# Check status and environment diagnostics
+# Check status, updates, and environment diagnostics
 python3 manage.py status-cli
+python3 manage.py update-cli --check
 node cli/statusline.mjs --doctor
+
+# Update from fork (preserving language / --details / hook settings)
+python3 manage.py update-cli --apply
 
 # Configure shared language or cache mode (avg | latest)
 python3 manage.py config-cli --language zh-CN --cache-mode avg
 
 # Clean stale *.tmp ledger files
 python3 manage.py clean-cli
+
+# Export standalone HTML dashboard report
+python3 manage.py usage-cli --html
 
 # Watch live usage report in another terminal
 python3 manage.py usage-cli --watch
