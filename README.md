@@ -1,5 +1,7 @@
 # Antigrative Dashboard CLI
 
+English | [简体中文](README.zh-CN.md)
+
 > **Upstream / Attribution (原作者与来源声明)**  
 > - **Upstream Repository**: [ATtacK030130/antigrative-dashboard](https://github.com/ATtacK030130/antigrative-dashboard) (derived from release `v0.9.25`)  
 > - **Original Authors**: **ATtacK030130** & **AG Pulse contributors**  
