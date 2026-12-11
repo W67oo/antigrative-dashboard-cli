@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-export const states = ['idle', 'thinking', 'working', 'tool_use', 'initializing'];
+export const states = ['idle', 'thinking', 'working', 'tool_use', 'reviewing', 'authenticating', 'initializing', 'error'];
 // Exact IDs observed in the official quota map. Never infer a shared Gemini
 // window from an arbitrary gemini-* suffix: Argon has a distinct weekly pool.
 const knownQuotaIds = new Set(['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly', 'gemini-argon-wtu-weekly']);
@@ -74,6 +74,11 @@ export function normalize(payload) {
     requestCacheRate: cacheRate(current),
     cost: { usd: number(cost.total_usd), estimated: cost.estimated === true },
     quotas,
+    cycleMode: ['accept-edits', 'auto', 'plan'].includes(payload.cycle_mode) ? payload.cycle_mode : null,
+    sandbox: payload.sandbox?.enabled === true,
+    subagentsRunning: Array.isArray(payload.subagents) ? payload.subagents.filter(s => s && s.status === 'running').length : 0,
+    taskCount: Number.isSafeInteger(payload.task_count) && payload.task_count > 0 ? payload.task_count : 0,
+    exceeds200k: payload.exceeds_200k_tokens === true,
   };
 }
 

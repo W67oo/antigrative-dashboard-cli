@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 
 NAME = 'antigrative-dashboard-cli'
@@ -128,7 +129,7 @@ def command(node, script, language=None, platform=None, details=False):
     return result
 
 
-def windows_shim(node, root, script, language=None):
+def windows_shim(node, root, script, language=None, details=False):
     """A tiny .cmd launcher avoids a PowerShell start on every refresh/model call.
 
     Returns (path, body) or None when the paths cannot be expressed safely, in
@@ -142,14 +143,16 @@ def windows_shim(node, root, script, language=None):
     if language and language not in LANGUAGES:
         raise RuntimeError('Language must be en, zh-CN or zh-TW.')
     # %~dp0 is the launcher's own directory (UTF-16 inside CMD); the file is ASCII.
-    body = '@echo off\r\n"' + node + '" "%~dp0cli\\' + script + '"' + (' --language ' + language if language else '') + '\r\n'
+    body = ('@echo off\r\n"' + node + '" "%~dp0cli\\' + script + '"'
+            + (' --language ' + language if language else '')
+            + (' --details' if details else '') + '\r\n')
     return target, body
 
 
 def launcher(node, root, script, language=None, platform=None, details=False):
     platform = platform or os.sys.platform
-    if platform == 'win32' and not details:
-        shim = windows_shim(node, root, script, language)
+    if platform == 'win32':
+        shim = windows_shim(node, root, script, language, details=details)
         if shim:
             return str(shim[0]), shim
     return command(node, root / 'cli' / script, language, platform, details=details), None
@@ -303,3 +306,19 @@ def status(home):
                       'enabled': configured and current.get('enabled', True) is not False,
                       'usageHook': hook, 'hooks': str(hooks_file), 'statistics': str(data_path(home)),
                       'directory': str(root), 'settings': str(settings)}, indent=2))
+
+
+def clean(home, max_age_seconds=0):
+    conv_dir = data_path(home) / 'conversations'
+    if not conv_dir.exists():
+        print('Cleaned 0 stale temporary files.')
+        return 0
+    removed = 0
+    for file in conv_dir.glob('*.tmp'):
+        if file.is_symlink() or not file.is_file():
+            continue
+        if max_age_seconds <= 0 or (time.time() - file.stat().st_mtime) >= max_age_seconds:
+            file.unlink(missing_ok=True)
+            removed += 1
+    print(f'Cleaned {removed} stale temporary file(s) from {display_path(conv_dir)}.')
+    return removed

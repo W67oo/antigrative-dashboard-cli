@@ -1,6 +1,7 @@
 """Dependency-free standalone CLI lifecycle manager for Antigrative Dashboard."""
 import argparse
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,6 +27,12 @@ def main():
     for action in ('uninstall-cli', 'status-cli'):
         sub.add_parser(action)
 
+    sub.add_parser('clean-cli', help='Remove stale temporary ledger files')
+
+    p = sub.add_parser('config-cli', help='Read or update shared CLI preferences (language / cache mode)')
+    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
+    p.add_argument('--cache-mode', choices=('avg', 'latest'))
+
     p = sub.add_parser('usage-cli', help='Print CLI usage details (same as #usage inside agy)')
     p.add_argument('--watch', action='store_true')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
@@ -42,6 +49,28 @@ def main():
             except KeyboardInterrupt:
                 return 0
 
+        if args.action == 'config-cli':
+            node = shutil.which('node')
+            if not node:
+                raise RuntimeError('Node.js 20+ is required on PATH.')
+            prefs_path = SOURCE / 'compat' / 'preferences.mjs'
+            payload = {}
+            if args.language:
+                payload['language'] = args.language
+            if args.cache_mode:
+                payload['cacheRateMode'] = args.cache_mode
+            call = 'set(JSON.parse(process.argv[2]))' if payload else 'get()'
+            script = (
+                "import { pathToFileURL } from 'node:url'; "
+                "import(pathToFileURL(process.argv[1]).href).then(async m => "
+                f"console.log(JSON.stringify(await new m.PreferencesStore().{call}, null, 2)))"
+            )
+            cmd = [node, '--input-type=module', '-e', script, str(prefs_path)]
+            if payload:
+                cmd.append(json.dumps(payload))
+            subprocess.run(cmd, check=True)
+            return 0
+
         spec = importlib.util.spec_from_file_location('pulse_cli_lifecycle', SOURCE / 'cli' / 'lifecycle.py')
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
@@ -49,6 +78,8 @@ def main():
             cli.install(SOURCE, HOME, args.node, args.language, hook=not args.no_hook, details=args.details)
         elif args.action == 'uninstall-cli':
             cli.uninstall(HOME)
+        elif args.action == 'clean-cli':
+            cli.clean(HOME)
         else:
             cli.status(HOME)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

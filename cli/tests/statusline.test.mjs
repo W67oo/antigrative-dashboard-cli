@@ -225,3 +225,25 @@ test('doctor reports environment checks without reading a payload', () => {
   assert.equal(result.status, 0, result.stdout);
   assert.match(result.stdout, /OK\s+node/); assert.match(result.stdout, /OK\s+ledger/); assert.match(result.stdout, /OK\s+#usage trigger/);
 });
+
+test('supports all official agent states, cacheRateMode, barHidden, and details badges', () => {
+  const errMetrics = normalize({ ...sample, agent_state: 'error', cycle_mode: 'auto', sandbox: { enabled: true },
+    subagents: [{ name: 'a', status: 'running' }, { name: 'b', status: 'completed' }], task_count: 2 });
+  assert.equal(errMetrics.cycleMode, 'auto');
+  assert.equal(errMetrics.sandbox, true);
+  assert.equal(errMetrics.subagentsRunning, 1);
+  assert.equal(errMetrics.taskCount, 2);
+  const errText = render(errMetrics, { language: 'zh-CN', width: 160, color: true, details: true });
+  assert.match(errText, /\x1b\[31m异常/);
+  assert.match(errText, /auto · 沙箱 · 子代理 1 · 后台任务 2/);
+  for (const [state, label] of [['reviewing', '审核中'], ['authenticating', '认证中']]) {
+    assert.match(render(normalize({ ...sample, agent_state: state }), { language: 'zh-CN', color: false }), new RegExp(label));
+  }
+  const latestText = render(errMetrics, { language: 'en', width: 140, color: false, cacheRateMode: 'latest',
+    stats: { session: { cacheRate: 90, tps: 50 }, turn: null, lastTurn: null } });
+  assert.match(latestText, /Cache 24\.8%/);
+  const hiddenText = render(errMetrics, { language: 'en', width: 140, color: false, barHidden: ['cache', 'speed'],
+    stats: { session: { cacheRate: 90, tps: 50 }, turn: null, lastTurn: null } });
+  assert.doesNotMatch(hiddenText, /Cache/);
+  assert.doesNotMatch(hiddenText, /t\/s/);
+});

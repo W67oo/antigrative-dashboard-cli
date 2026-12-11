@@ -3,7 +3,7 @@
 // conversation under a one-way key. No prompt text, IDs, paths or account data.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { generating, busy, cleanText } from './metrics.mjs';
@@ -24,11 +24,12 @@ export function estimateBucketCost(entry, model, date = '') {
   const pricing = getPricing();
   if (!pricing || !entry || !model) return null;
   const cacheRead = entry.cacheRead || 0;
+  const cacheWrite = entry.cacheWrite || 0;
   const cacheBase = entry.cacheBase || 0;
-  const uncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead) : (entry.input || 0);
+  const uncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead - cacheWrite) : (entry.input || 0);
   const output = entry.output || 0;
-  if (uncached <= 0 && cacheRead <= 0 && output <= 0) return null;
-  const usd = pricing.requestCostUsd({ model, uncached, cacheRead, cacheWrite: 0, output }, date);
+  if (uncached <= 0 && cacheRead <= 0 && cacheWrite <= 0 && output <= 0) return null;
+  const usd = pricing.requestCostUsd({ model, uncached, cacheRead, cacheWrite, output }, date);
   return typeof usd === 'number' && Number.isFinite(usd) && usd > 0 ? usd : null;
 }
 
@@ -41,8 +42,9 @@ export function estimateDayCost(dayEntry, date = '', fallbackModel = null) {
     return estimateBucketCost(dayEntry, fallbackModel, date) || 0;
   }
   const cacheRead = dayEntry.cacheRead || 0;
+  const cacheWrite = dayEntry.cacheWrite || 0;
   const cacheBase = dayEntry.cacheBase || 0;
-  const totalUncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead) : (dayEntry.input || 0);
+  const totalUncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead - cacheWrite) : (dayEntry.input || 0);
   let usd = 0;
   for (const [model, v] of models) {
     const mIn = Number(v.input) || 0, mOut = Number(v.output) || 0;
@@ -51,7 +53,7 @@ export function estimateDayCost(dayEntry, date = '', fallbackModel = null) {
       model,
       uncached: totalUncached * share,
       cacheRead: cacheRead * share,
-      cacheWrite: 0,
+      cacheWrite: cacheWrite * share,
       output: mOut,
     }, date);
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) usd += c;
@@ -77,7 +79,7 @@ export function dayKey(time) {
 }
 
 // cacheBase = uncached input + cache read + cache write of requests whose cache data is complete.
-export const bucket = () => ({ input: 0, output: 0, cacheRead: 0, cacheBase: 0, cost: 0, requests: 0 });
+export const bucket = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheBase: 0, cost: 0, requests: 0 });
 
 function empty(key, now) {
   return { schema: SCHEMA, key, model: null, modelId: null, firstSeen: now, lastSeen: now, baseline: null, last: null,
@@ -116,6 +118,7 @@ export function update(previous, metrics, key, now = Date.now()) {
       target.requests += 1;
       if (cacheComplete) {
         target.cacheRead += request.cacheRead;
+        target.cacheWrite = (target.cacheWrite || 0) + (request.cacheWrite || 0);
         target.cacheBase += request.input + request.cacheRead + (request.cacheWrite || 0);
       }
     }
@@ -137,7 +140,12 @@ export function update(previous, metrics, key, now = Date.now()) {
   if (record.turn) {
     if (changed) add(record.turn);
     record.turn.genMs += gen;
-    if (metrics.state === 'idle') { record.lastTurn = { ...record.turn, end: now }; record.turn = null; }
+    if (metrics.state === 'idle') {
+      if (record.turn.input > 0 || record.turn.output > 0 || record.turn.requests > 0) {
+        record.lastTurn = { ...record.turn, end: now };
+      }
+      record.turn = null;
+    }
   } else if (changed && record.lastTurn && now - record.lastTurn.end < LATE_MS) add(record.lastTurn);
 
   record.last = { t: now, state: metrics.state, input: totals.input, output: totals.output, cost, usage: usageKey };
@@ -189,9 +197,28 @@ export function load(dir, key) {
   } catch { return null; }
 }
 
+export function cleanupStaleTmp(dir, maxAgeMs = 60000, now = Date.now()) {
+  let removed = 0;
+  try {
+    const convDir = folder(dir);
+    for (const name of readdirSync(convDir)) {
+      if (!name.endsWith('.tmp')) continue;
+      try {
+        const file = join(convDir, name);
+        if (statSync(file).mtimeMs < now - maxAgeMs) {
+          rmSync(file, { force: true });
+          removed++;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
 export function save(dir, record) {
   if (!KEY.test(record.key || '')) throw new Error('Invalid ledger key');
   mkdirSync(folder(dir), { recursive: true, mode: 0o700 });
+  if (Math.random() < 0.05) cleanupStaleTmp(dir);
   const file = join(folder(dir), record.key + '.json');
   const temporary = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {

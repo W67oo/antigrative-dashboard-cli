@@ -2,7 +2,7 @@
 import { normalize, conversationKey } from './metrics.mjs';
 import { render } from './render.mjs';
 import { dataDir, load, save, update, stats } from './ledger.mjs';
-import { readStdin, debug, savedLanguage, colorEnabled, isUsageTrigger, asciiGlyphs } from './common.mjs';
+import { readStdin, debug, savedPreferences, colorEnabled, isUsageTrigger, asciiGlyphs } from './common.mjs';
 import { previewPayload, previewArgonPayload, previewStats } from './samples.mjs';
 
 const MAX_INPUT = 256 * 1024;
@@ -50,7 +50,7 @@ async function doctor() {
   check('Intl.Segmenter', true, typeof Intl.Segmenter === 'function' ? 'available' : 'missing (code-point fallback)');
   try { const { platformPaths } = await import('../compat/platform.mjs'); platformPaths(); check('desktop paths', true); }
   catch { check('desktop paths', false, 'unsupported platform'); }
-  check('language', true, (await savedLanguage()) || 'not saved (en)');
+  check('language', true, (await savedPreferences()).language || 'not saved (en)');
   check('symbols', true, `${asciiGlyphs() ? 'ASCII (legacy console detected; --unicode to override)' : 'Unicode'}`);
   try {
     const { mkdirSync, writeFileSync, rmSync } = await import('node:fs');
@@ -91,10 +91,13 @@ else if (opts) {
     if (!metrics.cost?.usd && summary?.session?.cost) {
       metrics.cost = { usd: summary.session.cost, estimated: summary.session.costEstimated === true };
     }
-    const language = opts.language || await savedLanguage() || 'en';
+    const prefs = await savedPreferences();
+    const language = opts.language || prefs.language || 'en';
     process.stdout.write((opts.json ? JSON.stringify(metrics) : render(metrics, {
       language, width: opts.width || metrics.width, details: opts.details, stats: summary, hint: !opts['no-hint'],
       ascii: opts.ascii || (!opts.unicode && asciiGlyphs()),
+      cacheRateMode: prefs.cacheRateMode || 'avg',
+      barHidden: prefs.barHidden || [],
       // Common light-background palette hints; never probe or alter the terminal.
       lightBackground: /(?:^|;)(?:7|15)$/.test(process.env.COLORFGBG || ''),
       color: !opts['no-color'] && colorEnabled(),

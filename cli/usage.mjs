@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Terminal usage details outside agy: `node cli/usage.mjs [--watch]`.
-import { usageText, buildReport } from './report.mjs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { usageText, buildReport, readLocalTranscriptUsage, latestTranscriptInBrain, readTranscriptRouting } from './report.mjs';
 import { dataDir, loadAll } from './ledger.mjs';
 import { colorEnabled, asciiGlyphs } from './common.mjs';
 
@@ -25,12 +27,26 @@ try {
 
 const color = !opts['no-color'] && colorEnabled() && process.stdout.isTTY !== false;
 const ascii = opts.ascii || (!opts.unicode && asciiGlyphs());
-const draw = async () => usageText({ language: opts.language, color, ascii });
+const brainDir = process.env.AG_PULSE_CLI_BRAIN || join(homedir(), '.gemini', 'antigravity-cli', 'brain');
+const draw = async () => {
+  const latest = latestTranscriptInBrain(brainDir);
+  return usageText({
+    conversationId: latest?.id || null,
+    transcriptPath: latest?.transcriptPath || null,
+    brainDir,
+    language: opts.language,
+    color,
+    ascii,
+  });
+};
 if (opts.help) process.stdout.write(help);
 else if (opts.json) {
   const records = loadAll(dataDir(), { since: Date.now() - 31 * 86400000 });
-  const report = buildReport({ records, current: records[0] || null });
-  process.stdout.write(JSON.stringify({ ranges: report.ranges, daily: report.daily, conversation: report.conversation }) + '\n');
+  const latest = latestTranscriptInBrain(brainDir);
+  const transcriptUsage = readLocalTranscriptUsage(brainDir, { currentId: latest?.id || null });
+  const routing = readTranscriptRouting(latest?.transcriptPath);
+  const report = buildReport({ records, current: records[0] || null, transcriptUsage, routing });
+  process.stdout.write(JSON.stringify({ source: report.source, ranges: report.ranges, daily: report.daily, conversation: report.conversation, currentTranscript: report.currentTranscript, routing: report.routing }) + '\n');
 } else if (opts.watch) {
   const tick = async () => process.stdout.write('\x1b[H\x1b[2J' + await draw() + '\n');
   await tick(); setInterval(tick, 2000);

@@ -30,15 +30,21 @@ export const labels = {
   en: { context: 'Context', cache: 'Cache', cacheRead: 'Cache read', tokens: 'Tokens', capacity: 'Capacity',
     created: 'Cache write', input: 'Input', output: 'Output', left: 'left', quota: 'Quota', week: 'week',
     disabled: 'Unavailable', unknown: 'Unknown', idle: 'Ready', thinking: 'Thinking', working: 'Working', tool_use: 'Tool',
-    initializing: 'Starting', turn: 'Turn', lastTurn: 'Last turn', hint: '#usage details', request: 'request', read: 'read' },
+    reviewing: 'Reviewing', authenticating: 'Signing in', initializing: 'Starting', error: 'Error',
+    subagents: 'subagents', tasks: 'tasks', sandbox: 'sandbox',
+    turn: 'Turn', lastTurn: 'Last turn', hint: '#usage details', request: 'request', read: 'read' },
   'zh-CN': { context: '上下文', cache: '缓存', cacheRead: '缓存读取', tokens: 'Token', capacity: '容量',
     created: '缓存写入', input: '输入', output: '输出', left: '剩余', quota: '额度', week: '周',
     disabled: '不可用', unknown: '未知', idle: '就绪', thinking: '思考中', working: '生成中', tool_use: '工具',
-    initializing: '启动中', turn: '本轮', lastTurn: '上轮', hint: '#usage 详情', request: '本次', read: '读取' },
+    reviewing: '审核中', authenticating: '认证中', initializing: '启动中', error: '异常',
+    subagents: '子代理', tasks: '后台任务', sandbox: '沙箱',
+    turn: '本轮', lastTurn: '上轮', hint: '#usage 详情', request: '本次', read: '读取' },
   'zh-TW': { context: '上下文', cache: '快取', cacheRead: '快取讀取', tokens: 'Token', capacity: '容量',
     created: '快取寫入', input: '輸入', output: '輸出', left: '剩餘', quota: '配額', week: '週',
     disabled: '無法使用', unknown: '未知', idle: '就緒', thinking: '思考中', working: '生成中', tool_use: '工具',
-    initializing: '啟動中', turn: '本輪', lastTurn: '上輪', hint: '#usage 詳情', request: '本次', read: '讀取' },
+    reviewing: '審核中', authenticating: '認證中', initializing: '啟動中', error: '異常',
+    subagents: '子代理', tasks: '背景任務', sandbox: '沙盒',
+    turn: '本輪', lastTurn: '上輪', hint: '#usage 詳情', request: '本次', read: '讀取' },
 };
 
 export const quotaGroups = week => ({
@@ -80,7 +86,8 @@ export const contextCode = used => used !== null && used >= 90 ? 31 : used !== n
 const variant = (pri, ...parts) => ({ pri, parts: parts.flat() });
 
 export function render(metrics, { language = 'en', width = metrics.width, color = true, details = false,
-  lightBackground = false, now = Date.now(), stats = null, hint = true, ascii = false } = {}) {
+  lightBackground = false, now = Date.now(), stats = null, hint = true, ascii = false,
+  cacheRateMode = 'avg', barHidden = [] } = {}) {
   const l = labels[language] || labels.en;
   width = Math.max(1, Math.min(500, width));
   const part = (text, code = 39, bold = false, dim = false) => ({ text, code, bold, dim });
@@ -150,21 +157,26 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
   if (totals.input !== null || totals.output !== null) main.push({ variants: [
     variant(50, part(`${l.tokens} `), ...tokenParts(totals.input, totals.output)),
     variant(68, ...tokenParts(totals.input, totals.output)), null] });
-  const sessionRate = stats?.session?.cacheRate ?? null;
-  const cacheRate = sessionRate ?? metrics.requestCacheRate ?? null;
-  const read = metrics.cacheReadTokens;
-  const cacheShort = language === 'zh-CN' ? '缓' : language === 'zh-TW' ? '快' : 'C';
-  if (cacheRate !== null) main.push({ variants: [
-    variant(40, part(`${l.cache} `), part(percentage(cacheRate), 35, true)),
-    variant(86, part(`${l.cache} `), part(percentage(cacheRate, 0), 35, true)),
-    variant(999, part(cacheShort, 39), part(percentage(cacheRate, 0), 35, true))] });
-  else main.push({ variants: [
-    variant(40, part(`${l.cacheRead} `), part(compact(read), read === null ? 39 : 35, true)),
-    variant(86, part(`${l.cache} `), part(compact(read), read === null ? 39 : 35, true)), null] });
+  const hidden = Array.isArray(barHidden) ? barHidden : [];
+  if (!hidden.includes('cache')) {
+    const sessionRate = stats?.session?.cacheRate ?? null;
+    const cacheRate = cacheRateMode === 'latest'
+      ? (metrics.requestCacheRate ?? sessionRate ?? null)
+      : (sessionRate ?? metrics.requestCacheRate ?? null);
+    const read = metrics.cacheReadTokens;
+    const cacheShort = language === 'zh-CN' ? '缓' : language === 'zh-TW' ? '快' : 'C';
+    if (cacheRate !== null) main.push({ variants: [
+      variant(40, part(`${l.cache} `), part(percentage(cacheRate), 35, true)),
+      variant(86, part(`${l.cache} `), part(percentage(cacheRate, 0), 35, true)),
+      variant(999, part(cacheShort, 39), part(percentage(cacheRate, 0), 35, true))] });
+    else main.push({ variants: [
+      variant(40, part(`${l.cacheRead} `), part(compact(read), read === null ? 39 : 35, true)),
+      variant(86, part(`${l.cache} `), part(compact(read), read === null ? 39 : 35, true)), null] });
+  }
   const tps = stats?.turn?.tps ?? stats?.session?.tps ?? null;
-  if (tps !== null) main.push({ variants: [variant(45, part(`≈${Math.round(tps)}`, 36, true), subtle(' t/s')), null] });
+  if (!hidden.includes('speed') && tps !== null) main.push({ variants: [variant(45, part(`≈${Math.round(tps)}`, 36, true), subtle(' t/s')), null] });
   if (metrics.cost?.usd) main.push({ variants: [variant(20, part(money(metrics.cost.usd, metrics.cost.estimated), 33)), null] });
-  const stateCode = metrics.state === 'idle' ? 32 : metrics.state ? 33 : 39;
+  const stateCode = metrics.state === 'idle' ? 32 : metrics.state === 'error' ? 31 : metrics.state ? 33 : 39;
   main.push({ variants: [variant(38, part('● ', stateCode), part(l[metrics.state] || l.unknown, stateCode)),
     variant(60, part('●', stateCode)), null] });
 
@@ -204,7 +216,8 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
   visible.forEach((group, index) => rows.push(quotaRow(group, index === visible.length - 1 && groups.length > visible.length ? `… +${groups.length - visible.length}` : null)));
 
   // Turn row: live while busy, last finished turn while idle.
-  const turn = stats?.turn || (metrics.state !== 'thinking' && metrics.state !== 'working' && metrics.state !== 'tool_use' ? stats?.lastTurn : null);
+  const hasTurnData = entry => !!(entry && (entry.input > 0 || entry.output > 0 || entry.requests > 0));
+  const turn = stats?.turn || (metrics.state !== 'thinking' && metrics.state !== 'working' && metrics.state !== 'tool_use' && hasTurnData(stats?.lastTurn) ? stats.lastTurn : null);
   if (turn) {
     const live = turn === stats?.turn;
     const segments = [{ variants: [variant(999, subtle(live ? l.turn : l.lastTurn))] }];
@@ -220,7 +233,21 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
 
   const lines = rows.map(segments => paint(layout(segments)));
   if (details) {
-    const more = `${metrics.model || 'Antigravity'} · ${l.capacity} ${compact(metrics.context.capacity)} · ${l.request} ${l.input} ${compact(metrics.inputTokens)} · ${l.output} ${compact(metrics.outputTokens)} · ${l.cacheRead} ${compact(metrics.cacheReadTokens)} · ${l.created} ${compact(metrics.cacheCreationTokens)}`;
+    const badges = [
+      metrics.cycleMode,
+      metrics.sandbox ? l.sandbox : null,
+      metrics.subagentsRunning ? `${l.subagents} ${metrics.subagentsRunning}` : null,
+      metrics.taskCount ? `${l.tasks} ${metrics.taskCount}` : null,
+    ].filter(Boolean);
+    const more = [
+      `${metrics.model || 'Antigravity'}`,
+      `${l.capacity} ${compact(metrics.context.capacity)}`,
+      `${l.request} ${l.input} ${compact(metrics.inputTokens)}`,
+      `${l.output} ${compact(metrics.outputTokens)}`,
+      `${l.cacheRead} ${compact(metrics.cacheReadTokens)}`,
+      `${l.created} ${compact(metrics.cacheCreationTokens)}`,
+      ...badges,
+    ].join(' · ');
     lines.push(paint([subtle(more)]));
   }
   const text = lines.join('\n');

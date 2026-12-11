@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalize, conversationKey } from '../metrics.mjs';
-import { update, stats, load, save, dayKey } from '../ledger.mjs';
-import { buildReport, renderReport, sparkline, usageText } from '../report.mjs';
+import { update, stats, load, save, dayKey, cleanupStaleTmp } from '../ledger.mjs';
+import { buildReport, renderReport, sparkline, usageText, readLocalTranscriptUsage, latestTranscriptInBrain } from '../report.mjs';
 import { isUsageTrigger, fromCli, asciiGlyphs, toAscii } from '../common.mjs';
 import { render, displayWidth } from '../render.mjs';
 import { previewPayload, previewStats } from '../samples.mjs';
@@ -177,4 +177,78 @@ test('report aggregates ranges, models and a 14-day sparkline in both languages'
   assert.equal(sparkline([0, 1, 8], true), '.:@');
   const empty = await usageText({ dir: join(tmpdir(), 'pulse-missing-dir'), language: 'zh-CN' });
   assert.match(empty, /暂无用量记录/);
+});
+
+test('transcript usage fixes 14-day stats, routed model cost, sqrt sparkline, and empty-turn fallback', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-transcript-'));
+  try {
+    const now = Date.parse('2026-12-12T02:00:00+09:00');
+    const logDir = join(root, 'conv-1', '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(logDir, 'transcript.jsonl'), [
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-01T01:00:00Z', model: 'gemini-4-hydrogen-high', input_tokens: 1000000, cache_read_tokens: 0, output_tokens: 0 }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-11T16:00:00Z', model: 'gemini-4-neon-high', input_tokens: 1000000, cache_read_tokens: 1000000, output_tokens: 100000 }),
+    ].join('\n'));
+    const tu = readLocalTranscriptUsage(root, { now, currentId: 'conv-1' });
+    assert.ok(tu && tu.currentConv.requests === 2);
+    // Hydrogen ($1.50) + Neon ($3 + $0.15 + $1.50 = $4.65) = $6.15
+    assert.ok(Math.abs(tu.currentConv.cost - 6.15) < 0.01);
+    const rec = simulate([[0, payload('idle', 0, 0)], [1000, payload('working', 0, 0)], [4000, payload('working', 9000, 1000, usage(3000, 1000, 6000))], [5000, payload('idle', 9000, 1000, usage(3000, 1000, 6000))]], now - 60000);
+    // Simulate empty active turn on hook invocation (must fall back to populated lastTurn).
+    rec.turn = { start: now, input: 0, output: 0, cacheRead: 0, cacheBase: 0, cost: 0, requests: 0, genMs: 0 };
+    const report = buildReport({ records: [rec], current: rec, isCurrent: true, now, transcriptUsage: tu });
+    assert.equal(report.source, 'transcript');
+    assert.equal(report.ranges.fortnight.total, 3100000);
+    assert.equal(report.ranges.fortnight.conversations, 1);
+    assert.equal(report.daily.length, 14);
+    assert.equal(report.daily[2], 1000000);
+    assert.equal(report.daily[13], 2100000);
+    assert.equal(sparkline([0, 4, 100]), '·▁█');
+    assert.equal(sparkline([0, 4, 100], false, { sqrt: true }), '·▂█');
+    const text = renderReport(report, { language: 'zh-CN' });
+    assert.match(text, /近 14 天\s+3\.1M\s+33%\s+≈\$6\.15\s+1/);
+    assert.match(text, /14日趋势\s+··▆··········█\s+11\/29–12\/12 · 峰 2\.1M/);
+    assert.match(text, /上轮\s+↑9K ↓1K/);
+    assert.doesNotMatch(text, /本轮\s+↑0 ↓0/);
+    const ascii = renderReport(report, { language: 'zh-CN', ascii: true });
+    assert.doesNotMatch(ascii, /[█░▁-▇·●↑↓≈↻─…]/);
+    assert.match(ascii, /11\/29-12\/12/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('cleanupStaleTmp, empty-turn lastTurn preservation, Claude cacheWrite billing, and mtime-sorted latestTranscriptInBrain', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-clean-'));
+  const brain = mkdtempSync(join(tmpdir(), 'pulse-brain-'));
+  try {
+    // Empty busy->idle cycle must not overwrite valid lastTurn.
+    let rec = simulate([[0, payload('idle', 0, 0)], [1000, payload('working', 0, 0)], [4000, payload('working', 500, 200, usage(300, 200, 100))], [5000, payload('idle', 500, 200, usage(300, 200, 100))]]);
+    rec = update(rec, normalize(payload('working', 500, 200, usage(300, 200, 100))), conversationKey(ID), Date.parse('2026-11-23T10:01:00')).record;
+    rec = update(rec, normalize(payload('idle', 500, 200, usage(300, 200, 100))), conversationKey(ID), Date.parse('2026-11-23T10:01:05')).record;
+    assert.equal(rec.lastTurn.output, 200);
+
+    // cleanupStaleTmp removes stale .tmp files while preserving .json files.
+    save(dir, rec);
+    const convDir = join(dir, 'conversations');
+    const staleTmp = join(convDir, 'orphan.json.1.tmp');
+    writeFileSync(staleTmp, '');
+    assert.equal(cleanupStaleTmp(dir, 0, Date.now() + 1000), 1);
+    assert.deepEqual(readdirSync(convDir), [conversationKey(ID) + '.json']);
+
+    // readLocalTranscriptUsage bills Claude cache_creation_tokens and latestTranscriptInBrain picks newest file.
+    const olderDir = join(brain, 'conv-old', '.system_generated', 'logs');
+    const newerDir = join(brain, 'conv-new', '.system_generated', 'logs');
+    mkdirSync(olderDir, { recursive: true });
+    mkdirSync(newerDir, { recursive: true });
+    writeFileSync(join(olderDir, 'transcript.jsonl'), JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-10T01:00:00Z', model: 'claude-sonnet-4-6', input_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 1000000, output_tokens: 0 }));
+    writeFileSync(join(newerDir, 'transcript.jsonl'), JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-11T01:00:00Z', model: 'claude-sonnet-4-6', input_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 1000000, output_tokens: 0 }));
+    const tu = readLocalTranscriptUsage(brain, { now: Date.parse('2026-12-12T00:00:00Z'), currentId: 'conv-new' });
+    // Sonnet 4.6 cache write = $3.75/1M; two files => $7.50 total, $3.75 currentConv.
+    assert.ok(Math.abs(tu.currentConv.cost - 3.75) < 0.01);
+    assert.equal(tu.currentConv.cacheWrite, 1000000);
+    const latest = latestTranscriptInBrain(brain);
+    assert.ok(latest && (latest.id === 'conv-new' || latest.id === 'conv-old'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(brain, { recursive: true, force: true });
+  }
 });

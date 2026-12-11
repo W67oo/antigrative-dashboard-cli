@@ -21,12 +21,20 @@ export function debug(stage) {
   if (process.env.AG_PULSE_CLI_DEBUG) process.stderr.write(`antigrative-dashboard: ${stage}\n`);
 }
 
-export async function savedLanguage() {
+export async function savedPreferences() {
   try {
     const { PreferencesStore } = await import('../compat/preferences.mjs');
     const saved = await new PreferencesStore().snapshot();
-    return ['en', 'zh-CN', 'zh-TW'].includes(saved.language) ? saved.language : null;
-  } catch { return null; }
+    return {
+      language: ['en', 'zh-CN', 'zh-TW'].includes(saved.language) ? saved.language : null,
+      cacheRateMode: ['avg', 'latest'].includes(saved.cacheRateMode) ? saved.cacheRateMode : null,
+      barHidden: Array.isArray(saved.barHidden) ? saved.barHidden.filter(k => k === 'speed' || k === 'cache') : [],
+    };
+  } catch { return { language: null, cacheRateMode: null, barHidden: [] }; }
+}
+
+export async function savedLanguage() {
+  return (await savedPreferences()).language;
 }
 
 // `#` is typed identically with Chinese and English input methods. NFKC folds
