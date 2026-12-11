@@ -47,38 +47,46 @@ export function isUsageTrigger(text, triggers = TRIGGERS) {
   return list.some(item => typeof item === 'string' && item.normalize('NFKC').trim().toLowerCase() === normalized);
 }
 
+export function isHelpTrigger(text) {
+  if (typeof text !== 'string' || text.length > 40) return false;
+  return /^#(?:help|h|帮助)$/i.test(text.normalize('NFKC').trim());
+}
+
 const STYLE_ALIASES = {
   theme: {
-    tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
-    catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
-    emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
-    mono: 'mono', '极简': 'mono', '黑白': 'mono',
-    default: 'default', '默认': 'default', '经典': 'default',
-    reset: '__reset__', '重置': '__reset__',
+    '1': 'tokyo', t: 'tokyo', tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
+    '2': 'catppuccin', c: 'catppuccin', catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
+    '3': 'emerald', e: 'emerald', emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
+    '4': 'mono', m: 'mono', mono: 'mono', '极简': 'mono', '黑白': 'mono',
+    '5': 'default', d: 'default', default: 'default', '默认': 'default', '经典': 'default',
+    n: '__next__', next: '__next__', '+': '__next__',
+    '0': '__reset__', r: '__reset__', reset: '__reset__', '重置': '__reset__',
   },
   bar: {
-    smooth: 'smooth', '平滑': 'smooth',
-    block: 'block', '方块': 'block',
-    pill: 'pill', '胶囊': 'pill',
-    dots: 'dots', '圆点': 'dots',
+    '1': 'smooth', s: 'smooth', smooth: 'smooth', '平滑': 'smooth',
+    '2': 'block', b: 'block', block: 'block', '方块': 'block',
+    '3': 'pill', p: 'pill', pill: 'pill', '胶囊': 'pill',
+    '4': 'dots', d: 'dots', dots: 'dots', '圆点': 'dots',
+    n: '__next__', next: '__next__', '+': '__next__',
   },
   style: {
-    card: 'card', '卡片': 'card',
-    plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
+    '1': 'card', c: 'card', card: 'card', '卡片': 'card',
+    '2': 'plain', p: 'plain', plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
+    n: '__next__', next: '__next__', '+': '__next__',
   },
 };
 
 export function parseStyleCommand(text) {
   if (typeof text !== 'string' || text.length > 40) return null;
   const normalized = text.normalize('NFKC').trim();
-  let match = normalized.match(/^#(?:theme|主题)(?:\s+(\S+))?$/i);
+  let match = normalized.match(/^#(?:t|theme|主题)(?:\s+(\S+))?$/i);
   let kind = 'theme';
   if (!match) {
-    match = normalized.match(/^#(?:bar|进度条)(?:\s+(\S+))?$/i);
+    match = normalized.match(/^#(?:b|bar|进度条)(?:\s+(\S+))?$/i);
     kind = 'bar';
   }
   if (!match) {
-    match = normalized.match(/^#(?:style|样式)(?:\s+(\S+))?$/i);
+    match = normalized.match(/^#(?:s|style|样式)(?:\s+(\S+))?$/i);
     kind = 'style';
   }
   if (!match) return null;
