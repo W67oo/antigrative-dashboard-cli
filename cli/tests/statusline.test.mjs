@@ -1,0 +1,227 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { normalize, countdown, cleanText } from '../metrics.mjs';
+import { render, displayWidth, truncate } from '../render.mjs';
+import { platformPaths, agentExecutables } from '../../compat/platform.mjs';
+import { previewPayload, previewStats } from '../samples.mjs';
+
+const script = fileURLToPath(new URL('../statusline.mjs', import.meta.url));
+const scratch = mkdtempSync(join(tmpdir(), 'pulse-cli-ledger-'));
+test.after(() => rmSync(scratch, { recursive: true, force: true }));
+const sample = {
+  model: { display_name: 'Gemini 3.5 Flash (High)' }, agent_state: 'working', terminal_width: 100,
+  context_window: { total_input_tokens: 88244, total_output_tokens: 61074, context_window_size: 1048576,
+    used_percentage: 14.24, current_usage: { input_tokens: 63382, output_tokens: 346,
+      cache_read_input_tokens: 20857, cache_creation_input_tokens: 0 } },
+  quota: { 'gemini-weekly': { remaining_fraction: 0.9378, reset_in_seconds: 560580 } },
+};
+const run = (input, args = [], env = {}) => spawnSync(process.execPath, [script, ...args], {
+  input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8',
+  env: { ...process.env, AG_PULSE_CLI_DATA: scratch, ...env }, timeout: 10000,
+});
+
+test('official contract shows occupancy, conversation totals and request cache hit; no speed without a ledger', () => {
+  const metrics = normalize(sample);
+  assert.equal(metrics.context.usedPercentage, 14.24);
+  assert.equal(metrics.cacheReadTokens, 20857);
+  assert.deepEqual(metrics.totals, { input: 88244, output: 61074 });
+  // 20857 / (63382 + 20857 + 0)
+  assert.ok(Math.abs(metrics.requestCacheRate - 24.757) < 0.01);
+  const text = render(metrics, { color: false, width: 120 });
+  assert.match(text, /Context 14\.2%/);
+  assert.match(text, /↑88\.2K ↓61\.1K/);
+  assert.match(text, /Cache 24\.8%/);
+  assert.doesNotMatch(text, /t\/s/);
+});
+
+test('Termux reports android and uses Linux/XDG paths instead of failing', () => {
+  const home = '/data/data/com.termux/files/home';
+  const paths = platformPaths({ platform: 'android', home, env: {} });
+  assert.equal(paths.settings, join(home, '.local', 'share', 'AntigravityPulse', 'settings.json'));
+  assert.ok(agentExecutables({ platform: 'android', home, env: {}, arch: 'arm64' }).some(file => file.endsWith('language_server_linux_arm64')));
+  assert.throws(() => platformPaths({ platform: 'aix', home, env: {} }));
+});
+
+test('density tiers keep every line within the terminal width with live turn statistics', () => {
+  const metrics = normalize(previewPayload({ quota: { 'gemini-5h': { remaining_fraction: 0.72, reset_in_seconds: 8100 },
+    'gemini-weekly': { remaining_fraction: 0.9, reset_in_seconds: 560580 }, '3p-5h': { remaining_fraction: 0.2 }, '3p-weekly': { remaining_fraction: 0.5 } } }));
+  for (const language of ['en', 'zh-CN', 'zh-TW']) for (let width = 1; width <= 160; width++) {
+    const lines = render(metrics, { width, language, color: false, stats: previewStats() }).split('\n');
+    assert.ok(lines.length <= 4);
+    for (const line of lines) assert.ok(displayWidth(line) <= width, `${language} ${width}: ${line}`);
+  }
+  const wide = render(metrics, { width: 140, language: 'zh-CN', color: false, stats: previewStats() });
+  assert.match(wide, /≈45 t\/s/); assert.match(wide, /本轮/); assert.match(wide, /#usage 详情/); assert.match(wide, /\$0\.42/);
+  const narrow = render(metrics, { width: 40, language: 'zh-CN', color: false, stats: previewStats() }).split('\n');
+  assert.match(narrow[0], /^上下文 44\.2%/);
+  assert.doesNotMatch(render(metrics, { width: 140, color: false, stats: previewStats(), hint: false }), /#usage/);
+});
+
+test('zero, missing and malformed values remain distinct; compaction and model switches are stateless', () => {
+  const zero = normalize({ context_window: { used_percentage: 0, current_usage: { cache_read_input_tokens: 0 } },
+    quota: { 'gemini-5h': { remaining_fraction: 0 } } });
+  const text = render(zero, { color: false });
+  assert.match(text, /Context 0%/); assert.match(text, /Cache read 0/); assert.match(text, /left\s+5h 0%/);
+  const missing = normalize({ model: { id: 'Claude' }, context_window: { used_percentage: '50', current_usage: { cache_read_input_tokens: -1 } } });
+  assert.equal(missing.context.usedPercentage, null); assert.equal(missing.cacheReadTokens, null);
+  assert.match(render(missing, { color: false }), /Context --.*Cache read --.*Quota --/s);
+  assert.equal(normalize({ context_window: { used_percentage: 2 } }).context.usedPercentage, 2);
+  assert.equal(normalize({ context_window: { used_percentage: 120 } }).context.usedPercentage, 120);
+  assert.equal(normalize({ context_window: { remaining_percentage: 70 } }).context.usedPercentage, 30);
+  assert.equal(normalize({ context_window: { remaining_percentage: 120 } }).context.usedPercentage, null);
+});
+
+test('quota reset never fabricates restored balances; unknown IDs retain identity', () => {
+  const now = Date.parse('2026-10-10T00:00:00Z');
+  const metrics = normalize({ quota: { 'unknown-future-bucket': { remaining_fraction: 0,
+    reset_time: '2026-10-09T00:00:00Z', reset_in_seconds: 100000 }, bad: { remaining_fraction: 2 } } });
+  assert.equal(countdown(metrics.quotas[0], now), '<1m');
+  const text = render(metrics, { color: false, width: 150, now });
+  assert.match(text, /unknown-future-bucket left\s+0%/); assert.match(text, /bad\s+left\s+--/);
+});
+
+test('render bounds account for CJK, emoji and combining clusters in all languages', () => {
+  const metrics = normalize({ ...sample, model: { display_name: '中文模型👨‍👩‍👧‍👦é🧪很长的模型名称'.repeat(6) },
+    quota: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`future-${i}`, { remaining_fraction: 0.5 }])) });
+  for (const language of ['en', 'zh-CN', 'zh-TW']) for (const width of [1, 2, 10, 20, 39, 55, 79, 80, 100, 120, 500]) {
+    const text = render(metrics, { width, language, color: false, details: true });
+    assert.ok(text.split('\n').length <= 5);
+    for (const line of text.split('\n')) assert.ok(displayWidth(line) <= width, `${width}: ${line}`);
+  }
+  assert.equal(displayWidth('中文'), 4); assert.equal(displayWidth('é'), 1);
+  assert.equal(displayWidth('👨‍👩‍👧‍👦'), 2); assert.equal(truncate('A🧪B', 3), 'A…');
+});
+
+test('primary metrics stay on the first row; quota families and windows have stable independent rows', () => {
+  const metrics = normalize({ ...sample, quota: {
+    '3p-weekly': { remaining_fraction: 0.08 }, 'gemini-weekly': { remaining_fraction: 0.95 },
+    'gemini-5h': { remaining_fraction: 1 }, '3p-5h': { remaining_fraction: 0.45 },
+  } });
+  for (const width of [55, 80, 100, 120]) {
+    const rows = render(metrics, { width, color: false }).split('\n');
+    assert.match(rows[0], /Context 14\.2%.*Cache 24\.8%/);
+    assert.doesNotMatch(rows[0], /Gemini|Claude|reset/);
+    assert.match(rows[1], /^Gemini\s+(?:left\s+)?5h 100%.*week 95%/);
+    assert.match(rows[2], /^Claude\/GPT\s+(?:left\s+)?5h 45%.*week 8% !/);
+  }
+  metrics.model = 'Claude Sonnet';
+  assert.match(render(metrics, { color: false }).split('\n')[1], /^Claude\/GPT/);
+});
+
+test('ANSI foreground and weight distinguish key values, alerts and secondary metadata without backgrounds', () => {
+  const metrics = normalize({ ...sample, context_window: { used_percentage: 95, current_usage: { cache_read_input_tokens: 24000 } },
+    quota: { 'gemini-5h': { remaining_fraction: 0.08, reset_in_seconds: 3600 } } });
+  const colored = render(metrics, { color: true, width: 120 });
+  const plain = render(metrics, { color: false, width: 120 });
+  assert.match(colored, /\x1b\[1;31m95%/);
+  assert.match(colored, /\x1b\[1;35m24K/);
+  assert.match(colored, /\x1b\[1;31m8%/);
+  assert.match(colored, /\x1b\[2;39m.*↻/);
+  assert.equal(colored.replace(/\x1b\[[\d;]+m/g, ''), plain);
+  assert.doesNotMatch(colored, /\x1b\[(?:\d+;)*4\d(?:;|m)/);
+});
+
+test('remaining quota uses green at 70+, yellow at 30..70, red below 30 for both numbers and bars', () => {
+  for (const [remaining, code, alert] of [[0, 31, true], [29.9, 31, true], [30, 33, false],
+    [69.9, 33, false], [70, 32, false], [100, 32, false]]) {
+    const metrics = normalize({ quota: { 'gemini-5h': { remaining_fraction: remaining / 100 } } });
+    const row = render(metrics, { width: 120, color: true }).split('\n')[1];
+    assert.ok(row.includes(`\x1b[1;${code}m${remaining}%`), `${remaining}: wrong number color`);
+    if (remaining >= 29.9) assert.match(row, new RegExp(`\\x1b\\[${code}m█`));
+    assert.equal(row.includes(' !'), alert);
+  }
+  const missing = render(normalize({ quota: { 'gemini-5h': {} } }), { width: 120, color: true });
+  assert.doesNotMatch(missing, /\x1b\[1;31m/);
+});
+
+test('shared Claude/GPT quota has distinct brand labels without splitting or recoloring balances', () => {
+  const metrics = normalize({ model: { display_name: 'GPT' }, quota: {
+    '3p-5h': { remaining_fraction: 0.75 }, '3p-weekly': { remaining_fraction: 0.49 },
+  } });
+  const colored = render(metrics, { color: true, width: 120 });
+  assert.match(colored, /\x1b\[1;38;2;218;119;86mClaude\x1b\[0m/);
+  assert.match(colored, /\x1b\[1;38;2;248;250;252mGPT\x1b\[0m/);
+  assert.match(colored, /\x1b\[1;32m75%/);
+  assert.match(colored, /\x1b\[1;33m49%/);
+  assert.equal(colored.replace(/\x1b\[[\d;]+m/g, ''), render(metrics, { color: false, width: 120 }));
+  assert.equal(colored.split('\n').length, 2);
+  for (const language of ['en', 'zh-CN', 'zh-TW']) for (const width of [1, 8, 10, 11, 20, 55, 80]) {
+    for (const line of render(metrics, { language, width, color: true }).split('\n')) {
+      assert.ok(displayWidth(line.replace(/\x1b\[[\d;]+m/g, '')) <= width);
+    }
+  }
+  const light = render(metrics, { lightBackground: true });
+  assert.match(light, /\x1b\[1;39mGPT/);
+  assert.match(light, /\x1b\[1;38;2;218;119;86mClaude/);
+  const env = { ...process.env, TERM: 'xterm-256color', COLORFGBG: '0;15' }; delete env.NO_COLOR;
+  const result = spawnSync(process.execPath, [script], { input: JSON.stringify({ quota: { '3p-5h': { remaining_fraction: 1 } } }), encoding: 'utf8', env });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /\x1b\[1;39mGPT/);
+});
+
+test('model and bucket labels cannot inject ANSI, control characters or bidi overrides', () => {
+  const hostile = '\x1b]0;SECRET_TITLE\x07\x1b[31mGemini\n\r\x08\u202e';
+  assert.equal(cleanText(hostile), 'Gemini');
+  const output = render(normalize({ model: { id: hostile }, quota: { [hostile]: {} } }), { color: false });
+  assert.doesNotMatch(output, /SECRET|[\x00-\x09\x0b-\x1f\x7f\u202e]/);
+});
+
+test('process accepts stdin and whitelists output without accessing transcripts or exposing account metadata', () => {
+  const result = run({ ...sample, email: 'SECRET_EMAIL', transcript_path: 'SECRET_PATH', cwd: 'SECRET_DIR', api_key: 'SECRET_KEY' }, ['--json']);
+  assert.equal(result.status, 0); assert.equal(result.stderr, '');
+  assert.doesNotMatch(result.stdout, /SECRET|email|transcript|cwd|session/);
+  assert.equal(JSON.parse(result.stdout).cacheReadTokens, 20857);
+});
+
+test('malformed and oversized inputs degrade quietly with exit 0 so agy never disables the status line', () => {
+  for (const input of ['{SECRET', 'null', '[]', '"SECRET"', ' '.repeat(262145)]) {
+    const result = run(input);
+    assert.equal(result.status, 0); assert.equal(result.stderr, '');
+    assert.equal(result.stdout, 'Antigrative Dashboard: --\n');
+    // Debug mode names only the failing stage, never payload text.
+    const debug = run(input, [], { AG_PULSE_CLI_DEBUG: '1' });
+    assert.match(debug.stderr, /^antigrative-dashboard: (input-json|input-size|payload)\n$/);
+    assert.doesNotMatch(debug.stderr, /SECRET/);
+  }
+  assert.equal(run({}, ['--language', 'SECRET']).status, 1);
+  assert.equal(run({}, ['--width', '0']).status, 1);
+});
+
+test('NO_COLOR and TERM=dumb disable foreground ANSI even when stdout is piped', () => {
+  assert.doesNotMatch(run(sample, [], { NO_COLOR: '' }).stdout, /\x1b/);
+  assert.doesNotMatch(run(sample, [], { TERM: 'dumb' }).stdout, /\x1b/);
+  assert.doesNotMatch(run(sample, ['--no-color']).stdout, /\x1b/);
+  const env = { ...process.env }; delete env.NO_COLOR; env.TERM = 'xterm';
+  const result = spawnSync(process.execPath, [script], { input: JSON.stringify(sample), encoding: 'utf8', env });
+  assert.match(result.stdout, /\x1b\[36m/); assert.doesNotMatch(result.stdout, /\x1b\[4[0-9]m/);
+});
+
+test('language survives separate process runs and explicit override; preview writes no history', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pulse-cli-'));
+  try {
+    const local = join(root, 'AntigravityPulse'); mkdirSync(local);
+    writeFileSync(join(local, 'preferences.json'), JSON.stringify({ schema: 1, language: 'zh-CN', revision: 1 }));
+    const env = { LOCALAPPDATA: root, XDG_DATA_HOME: root, HOME: root };
+    // macOS has a fixed Application Support path.
+    const mac = join(root, 'Library', 'Application Support', 'AntigravityPulse'); mkdirSync(mac, { recursive: true });
+    writeFileSync(join(mac, 'preferences.json'), JSON.stringify({ schema: 1, language: 'zh-CN', revision: 1 }));
+    for (let i = 0; i < 2; i++) assert.match(run({}, ['--preview', '--no-color'], env).stdout, /上下文/);
+    assert.match(run({}, ['--preview', '--language', 'en', '--no-color'], env).stdout, /Context/);
+    assert.equal(JSON.parse(run({}, ['--json', '--preview'], env).stdout).context.usedPercentage, 44.2);
+    for (const file of [join(local, 'preferences.json'), join(mac, 'preferences.json')]) writeFileSync(file, JSON.stringify({ schema: 1, language: 'zh-TW', revision: 2 }));
+    for (let i = 0; i < 2; i++) assert.match(run({}, ['--preview', '--no-color'], env).stdout, /快取/);
+    assert.match(run({}, ['--preview', '--language', 'zh-TW', '--no-color'], env).stdout, /快取/);
+    assert.match(run({}, ['--preview', '--language', 'en', '--no-color'], env).stdout, /Cache/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('doctor reports environment checks without reading a payload', () => {
+  const result = spawnSync(process.execPath, [script, '--doctor'], { encoding: 'utf8', env: { ...process.env, AG_PULSE_CLI_DATA: scratch }, timeout: 10000 });
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.stdout, /OK\s+node/); assert.match(result.stdout, /OK\s+ledger/); assert.match(result.stdout, /OK\s+#usage trigger/);
+});

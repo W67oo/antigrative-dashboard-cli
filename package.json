@@ -1,0 +1,18 @@
+{
+  "name": "antigrative-dashboard-cli",
+  "version": "0.9.25-cli.1",
+  "private": true,
+  "description": "Standalone CLI edition of Antigrative Dashboard for Antigravity CLI (agy), derived from ATtacK030130/antigrative-dashboard",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/W67oo/antigrative-dashboard-cli"
+  },
+  "upstream": "https://github.com/ATtacK030130/antigrative-dashboard",
+  "scripts": {
+    "test": "node --test cli/tests/*.test.mjs",
+    "preview": "node cli/statusline.mjs --preview --language zh-CN",
+    "preview:details": "node cli/statusline.mjs --preview --language zh-CN --details",
+    "doctor": "node cli/statusline.mjs --doctor"
+  }
+}

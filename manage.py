@@ -1,0 +1,61 @@
+"""Dependency-free standalone CLI lifecycle manager for Antigrative Dashboard."""
+import argparse
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+SOURCE = Path(__file__).resolve().parent
+_path_spec = importlib.util.spec_from_file_location('pulse_paths', SOURCE / 'compat' / 'platform_paths.py')
+_paths_module = importlib.util.module_from_spec(_path_spec)
+_path_spec.loader.exec_module(_paths_module)
+HOME = _paths_module.platform_paths()['home']
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Antigrative Dashboard CLI lifecycle manager')
+    sub = parser.add_subparsers(dest='action', required=True)
+
+    p = sub.add_parser('install-cli', help='Install the official CLI statusLine adapter independently of desktop')
+    p.add_argument('--node', help='Node.js 20+ executable (defaults to PATH)')
+    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice')
+    p.add_argument('--no-hook', action='store_true', help='Do not register the #usage hook in ~/.gemini/config/hooks.json')
+    p.add_argument('--details', action='store_true', help='Include capacity and current request token counts in statusLine')
+
+    for action in ('uninstall-cli', 'status-cli'):
+        sub.add_parser(action)
+
+    p = sub.add_parser('usage-cli', help='Print CLI usage details (same as #usage inside agy)')
+    p.add_argument('--watch', action='store_true')
+    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
+
+    args = parser.parse_args()
+    try:
+        if args.action == 'usage-cli':
+            node = shutil.which('node')
+            if not node:
+                raise RuntimeError('Node.js 20+ is required on PATH.')
+            extra = (['--watch'] if args.watch else []) + (['--language', args.language] if args.language else [])
+            try:
+                return subprocess.call([node, str(SOURCE / 'cli' / 'usage.mjs'), *extra])
+            except KeyboardInterrupt:
+                return 0
+
+        spec = importlib.util.spec_from_file_location('pulse_cli_lifecycle', SOURCE / 'cli' / 'lifecycle.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        if args.action == 'install-cli':
+            cli.install(SOURCE, HOME, args.node, args.language, hook=not args.no_hook, details=args.details)
+        elif args.action == 'uninstall-cli':
+            cli.uninstall(HOME)
+        else:
+            cli.status(HOME)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f'Antigrative Dashboard: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
