@@ -73,9 +73,59 @@ export function dataDir({ env = process.env, home = homedir() } = {}) {
 }
 const folder = dir => join(dir, 'conversations');
 
-export function dayKey(time) {
-  const d = new Date(time);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const tzFormatters = new Map();
+function tzParts(time, timeZone = 'auto') {
+  if (!timeZone || timeZone === 'auto') {
+    const d = new Date(time);
+    return {
+      year: String(d.getFullYear()),
+      month: String(d.getMonth() + 1).padStart(2, '0'),
+      day: String(d.getDate()).padStart(2, '0'),
+      hour: d.getHours(),
+    };
+  }
+  let fmt = tzFormatters.get(timeZone);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        hour12: false,
+      });
+      tzFormatters.set(timeZone, fmt);
+    } catch {
+      return tzParts(time, 'auto');
+    }
+  }
+  const parts = fmt.formatToParts(new Date(time));
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hourNum = Number(map.hour);
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: Number.isFinite(hourNum) ? hourNum % 24 : 0,
+  };
+}
+
+export function dayKey(time, timeZone = 'auto') {
+  const { year, month, day } = tzParts(time, timeZone);
+  return `${year}-${month}-${day}`;
+}
+
+export function mmddKey(time, timeZone = 'auto') {
+  const { month, day } = tzParts(time, timeZone);
+  return `${month}/${day}`;
+}
+
+export function hourOf(time, timeZone = 'auto') {
+  return tzParts(time, timeZone).hour;
 }
 
 // cacheBase = uncached input + cache read + cache write of requests whose cache data is complete.
@@ -90,7 +140,7 @@ function empty(key, now) {
 const delta = (current, previous) => current !== null && previous !== null && previous !== undefined && current >= previous
   ? current - previous : 0;
 
-export function update(previous, metrics, key, now = Date.now()) {
+export function update(previous, metrics, key, now = Date.now(), { timeZone = 'auto' } = {}) {
   const record = previous && previous.schema === SCHEMA && previous.key === key ? structuredClone(previous) : empty(key, now);
   const last = record.last;
   const totals = metrics.totals || { input: null, output: null };
@@ -126,7 +176,7 @@ export function update(previous, metrics, key, now = Date.now()) {
   record.genMs += gen;
   if (changed) {
     add(record.observed);
-    const day = record.days[dayKey(now)] ||= { ...bucket(), models: {} };
+    const day = record.days[dayKey(now, timeZone)] ||= { ...bucket(), models: {} };
     add(day);
     const model = cleanText(metrics.model || record.model || 'unknown', 48);
     if (day.models[model] || Object.keys(day.models).length < MODEL_LIMIT) {
@@ -169,23 +219,23 @@ export function update(previous, metrics, key, now = Date.now()) {
 const rate = (read, base) => base > 0 ? read / base * 100 : null;
 const speed = (output, ms) => ms >= 2000 && output > 0 ? output / (ms / 1000) : null;
 
-export function summarize(entry, now = Date.now(), model = null) {
+export function summarize(entry, now = Date.now(), model = null, { timeZone = 'auto' } = {}) {
   if (!entry) return null;
-  const est = !entry.cost && model ? estimateBucketCost(entry, model, dayKey(entry.end ?? now)) : null;
+  const est = !entry.cost && model ? estimateBucketCost(entry, model, dayKey(entry.end ?? now, timeZone)) : null;
   return { input: entry.input, output: entry.output, cost: entry.cost || est || 0, costEstimated: !entry.cost && !!est,
     requests: entry.requests,
     cacheRate: rate(entry.cacheRead, entry.cacheBase), tps: speed(entry.output, entry.genMs),
     elapsed: (entry.end ?? now) - entry.start, end: entry.end ?? null };
 }
 
-export function stats(record, now = Date.now()) {
+export function stats(record, now = Date.now(), { timeZone = 'auto' } = {}) {
   if (!record) return null;
   const model = record.model || record.modelId || null;
-  const sessionEst = !record.observed.cost && model ? estimateBucketCost(record.observed, model, dayKey(record.lastSeen || now)) : null;
+  const sessionEst = !record.observed.cost && model ? estimateBucketCost(record.observed, model, dayKey(record.lastSeen || now, timeZone)) : null;
   return {
     session: { cacheRate: rate(record.observed.cacheRead, record.observed.cacheBase), tps: speed(record.observed.output, record.genMs),
       cost: record.observed.cost || sessionEst || 0, costEstimated: !record.observed.cost && !!sessionEst },
-    turn: summarize(record.turn, now, model), lastTurn: summarize(record.lastTurn, now, model),
+    turn: summarize(record.turn, now, model, { timeZone }), lastTurn: summarize(record.lastTurn, now, model, { timeZone }),
   };
 }
 

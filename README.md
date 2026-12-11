@@ -18,13 +18,17 @@ Standalone **CLI-only** export of **Antigrative Dashboard** for **Antigravity CL
    - **14-day stats & model routing**: Scans up to 200 most recent `transcript.jsonl` files (sorted by `mtimeMs`, billing Claude `cache_creation_tokens`), adds a `14 days` summary row, square-root scaled `14d trend` with date range & peak, and per-conversation model routing trajectory.
 3. **Standalone HTML Dashboard (`cli/html-report.mjs`, `manage.py usage-cli --html`)**:
    - Generates a self-contained, mobile-friendly dark-mode HTML dashboard with KPI cards, 14-day & 24-hour bar charts, merged model table, quota pace cards, context composition bar, and routing trajectory.
-4. **Status line, ledger & updater fixes (`cli/ledger.mjs`, `cli/metrics.mjs`, `cli/render.mjs`, `cli/statusline.mjs`, `cli/lifecycle.py`, `manage.py`)**:
+4. **Visual beautification engine & zero-hardcoding config (`cli/theme.mjs`, `cli/config.mjs`)**:
+   - **5 TrueColor & ANSI themes** (`tokyo` default, `catppuccin`, `emerald`, `mono`, `default`), **4 progress bar styles** (`smooth` 1/8-block default, `block`, `pill`, `dots`), **left-anchored rounded card layout** (`card` / `plain`), **4-color segmented context composition bar**, and **heat-gradient 14-day / 24h sparklines**.
+   - **Unified CLI config (`<dataDir>/config.json`)**: customizes theme, bar/report style, `#usage` hook base color (`auto` or ANSI SGR/named color), IANA timezone (`auto` or e.g. `Asia/Shanghai`), custom triggers, hidden status-line modules, thresholds, and scan limits via `manage.py config-cli` or `AG_PULSE_CLI_*` environment variables (keeping Desktop's `preferences.json` schema untouched).
+   - **Dynamic updater source discovery**: `manage.py update-cli` resolves fork/upstream repo and branch dynamically from `git remote`, `package.json`, `config.json`, or env vars without hardcoded URLs.
+5. **Status line, ledger & lifecycle fixes (`cli/ledger.mjs`, `cli/metrics.mjs`, `cli/render.mjs`, `cli/statusline.mjs`, `cli/lifecycle.py`, `manage.py`)**:
    - Opportunistically cleans stale `.tmp` orphan ledger files (`cleanupStaleTmp`), plus `manage.py clean-cli` and `manage.py config-cli`.
    - Preserves the last non-empty `lastTurn` when an empty `working → idle` cycle occurs.
-   - Supports all official `agent_state` values (`reviewing`, `authenticating`, `error`), `cacheRateMode` (`avg` / `latest`), `barHidden` (`speed` / `cache`), `--details` badges (`cycle_mode`, `sandbox`, running `subagents`, `task_count`), and Windows `.cmd` shims with `--details`.
+   - Supports all official `agent_state` values (`reviewing`, `authenticating`, `error`), `cacheRateMode` (`avg` / `latest`), `barHidden` / `hidden`, `--details` badges (`cycle_mode`, `sandbox`, running `subagents`, `task_count`), and Windows `.cmd` shims with `--details`.
    - Adds `manage.py update-cli [--check | --apply] [--source fork|upstream]` to check or pull updates cleanly.
-5. **Isolated `#usage` / `##` multi-color + white base text**: `cli/hook.mjs` enables native multi-color rendering (`colorEnabled()`) and wraps base foreground text with isolated white ANSI (`HOOK_BASE_COLOR = '37'`) so `agy`'s `errorMessage` wrapper does not turn the report red.
-6. **Android Termux Python 3.14 compatibility**: `compat/platform_paths.py` accepts `sys.platform == 'android'` alongside `linux`.
+6. **Isolated `#usage` / `##` multi-color + configurable base text**: `cli/hook.mjs` enables native multi-color rendering (`colorEnabled()`) and wraps base foreground text with the active theme's text color (or configured `hookBaseColor`) so `agy`'s `errorMessage` wrapper stays readable.
+7. **Android Termux Python 3.14 compatibility**: `compat/platform_paths.py` accepts `sys.platform == 'android'` alongside `linux`.
 
 ## Requirements
 
@@ -49,8 +53,10 @@ node cli/statusline.mjs --doctor
 # Update from fork (preserving language / --details / hook settings)
 python3 manage.py update-cli --apply
 
-# Configure shared language or cache mode (avg | latest)
-python3 manage.py config-cli --language zh-CN --cache-mode avg
+# Configure shared preferences + CLI theme, bars, hook color, timezone, and triggers
+python3 manage.py config-cli --language zh-CN --cache-mode avg --theme tokyo --bar-style smooth --report-style card
+python3 manage.py config-cli --tz Asia/Shanghai --hook-color auto
+python3 manage.py config-cli --reset
 
 # Clean stale *.tmp ledger files
 python3 manage.py clean-cli

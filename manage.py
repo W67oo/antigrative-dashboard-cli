@@ -29,13 +29,26 @@ def main():
 
     sub.add_parser('clean-cli', help='Remove stale temporary ledger files')
 
-    p = sub.add_parser('config-cli', help='Read or update shared CLI preferences (language / cache mode)')
+    p = sub.add_parser('config-cli', help='Read or update shared preferences and CLI visual/runtime config')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
     p.add_argument('--cache-mode', choices=('avg', 'latest'))
+    p.add_argument('--theme', choices=('default', 'tokyo', 'catppuccin', 'emerald', 'mono'))
+    p.add_argument('--bar-style', choices=('block', 'smooth', 'pill', 'dots'))
+    p.add_argument('--report-style', choices=('card', 'plain'))
+    p.add_argument('--hook-color', help='Hook base foreground: auto, white/green/cyan/..., or ANSI SGR digits')
+    p.add_argument('--tz', help='Timezone for day/hour buckets (auto or IANA name like Asia/Shanghai)')
+    p.add_argument('--triggers', help='Comma-separated #usage triggers (e.g. "#usage,#u,#用量,##")')
+    p.add_argument('--hide', help='Comma-separated statusLine modules to hide (speed,cache,tokens,cost,turn,quota,hint) or "none"')
+    p.add_argument('--details', choices=('on', 'off'), help='Always show --details line in statusLine')
+    p.add_argument('--reset', action='store_true', help='Reset CLI config (config.json) back to defaults')
 
     p = sub.add_parser('usage-cli', help='Print CLI usage details (same as #usage inside agy)')
     p.add_argument('--watch', action='store_true')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
+    p.add_argument('--theme', choices=('default', 'tokyo', 'catppuccin', 'emerald', 'mono'))
+    p.add_argument('--style', choices=('card', 'plain'))
+    p.add_argument('--bar-style', choices=('block', 'smooth', 'pill', 'dots'))
+    p.add_argument('--tz', help='Override timezone (auto or IANA)')
     p.add_argument('--html', nargs='?', const='__default__', help='Export a standalone HTML dashboard report')
 
     p = sub.add_parser('update-cli', help='Check for updates or update CLI adapter from fork/upstream')
@@ -51,7 +64,14 @@ def main():
             node = shutil.which('node')
             if not node:
                 raise RuntimeError('Node.js 20+ is required on PATH.')
-            extra = (['--watch'] if args.watch else []) + (['--language', args.language] if args.language else [])
+            extra = (
+                (['--watch'] if args.watch else [])
+                + (['--language', args.language] if args.language else [])
+                + (['--theme', args.theme] if args.theme else [])
+                + (['--style', args.style] if args.style else [])
+                + (['--bar-style', args.bar_style] if args.bar_style else [])
+                + (['--tz', args.tz] if args.tz else [])
+            )
             if args.html is not None:
                 extra.append('--html')
                 if args.html != '__default__':
@@ -66,20 +86,54 @@ def main():
             if not node:
                 raise RuntimeError('Node.js 20+ is required on PATH.')
             prefs_path = SOURCE / 'compat' / 'preferences.mjs'
-            payload = {}
+            config_path = SOURCE / 'cli' / 'config.mjs'
+
+            pref_patch = {}
             if args.language:
-                payload['language'] = args.language
+                pref_patch['language'] = args.language
             if args.cache_mode:
-                payload['cacheRateMode'] = args.cache_mode
-            call = 'set(JSON.parse(process.argv[2]))' if payload else 'get()'
+                pref_patch['cacheRateMode'] = args.cache_mode
+
+            cli_patch = {}
+            if args.theme:
+                cli_patch['theme'] = args.theme
+            if args.bar_style:
+                cli_patch['barStyle'] = args.bar_style
+            if args.report_style:
+                cli_patch['reportStyle'] = args.report_style
+            if args.hook_color is not None:
+                cli_patch['hookBaseColor'] = args.hook_color
+            if args.tz is not None:
+                cli_patch['timezone'] = args.tz
+            if args.triggers is not None:
+                cli_patch['triggers'] = [t.strip() for t in args.triggers.split(',') if t.strip()]
+            if args.hide is not None:
+                raw_hide = args.hide.strip()
+                cli_patch['hidden'] = [] if raw_hide in ('none', '') else [h.strip() for h in raw_hide.split(',') if h.strip()]
+            if args.details is not None:
+                cli_patch['details'] = (args.details == 'on')
+
             script = (
                 "import { pathToFileURL } from 'node:url'; "
-                "import(pathToFileURL(process.argv[1]).href).then(async m => "
-                f"console.log(JSON.stringify(await new m.PreferencesStore().{call}, null, 2)))"
+                "const prefMod = await import(pathToFileURL(process.argv[1]).href); "
+                "const cfgMod = await import(pathToFileURL(process.argv[2]).href); "
+                "const prefPatch = JSON.parse(process.argv[3]); "
+                "const cliPatch = JSON.parse(process.argv[4]); "
+                "const doReset = process.argv[5] === '1'; "
+                "const store = new prefMod.PreferencesStore(); "
+                "const preferences = Object.keys(prefPatch).length ? await store.set(prefPatch) : await store.get(); "
+                "let cliConfig; "
+                "if (doReset) cliConfig = cfgMod.resetConfig(); "
+                "else if (Object.keys(cliPatch).length) cliConfig = cfgMod.saveConfig(cliPatch); "
+                "else cliConfig = cfgMod.loadConfig(); "
+                "console.log(JSON.stringify({ preferences, cliConfig }, null, 2));"
             )
-            cmd = [node, '--input-type=module', '-e', script, str(prefs_path)]
-            if payload:
-                cmd.append(json.dumps(payload))
+            cmd = [
+                node, '--input-type=module', '-e', script,
+                str(prefs_path), str(config_path),
+                json.dumps(pref_patch), json.dumps(cli_patch),
+                '1' if args.reset else '0',
+            ]
             subprocess.run(cmd, check=True)
             return 0
 

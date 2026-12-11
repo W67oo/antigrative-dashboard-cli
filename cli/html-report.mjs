@@ -1,6 +1,8 @@
 // Zero-dependency single-file HTML dashboard renderer for `usage --html`.
 import { compact, percentage, money, duration, countdown } from './metrics.mjs';
 import { groupQuotas } from './render.mjs';
+import { getTheme } from './theme.mjs';
+import { mmddKey } from './ledger.mjs';
 
 const DAY = 86400000;
 
@@ -205,17 +207,35 @@ const num = (value, fallback = 0) =>
 const clampPct = value =>
   Math.max(0, Math.min(100, Number(num(value, 0).toFixed(2))));
 
-function formatDateTime(ts) {
+function formatDateTime(ts, timeZone = 'auto') {
   const d = new Date(ts);
   if (!Number.isFinite(d.getTime())) return '--';
-  const pad = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (!timeZone || timeZone === 'auto') {
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const m = {};
+    for (const p of parts) if (p.type !== 'literal') m[p.type] = p.value;
+    return `${m.year}-${m.month}-${m.day} ${String(Number(m.hour) % 24).padStart(2, '0')}:${m.minute}:${m.second}`;
+  } catch {
+    return formatDateTime(ts, 'auto');
+  }
 }
 
-function formatMmDd(ts) {
-  const d = new Date(ts);
-  if (!Number.isFinite(d.getTime())) return '--';
-  return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+function formatMmDd(ts, timeZone = 'auto') {
+  if (!Number.isFinite(new Date(ts).getTime())) return '--';
+  return mmddKey(ts, timeZone);
 }
 
 function renderKpis(report, t) {
@@ -422,16 +442,16 @@ function renderConversation(report, t) {
     </section>`;
 }
 
-function renderDailyChart(report, t, now) {
+function renderDailyChart(report, t, now, timeZone = 'auto') {
   if (!Array.isArray(report.daily) || !report.daily.length) return '';
   const values = report.daily.map(v => num(v, 0));
   const max = Math.max(0, ...values);
   const len = values.length;
-  const fromLabel = formatMmDd(now - (len - 1) * DAY);
-  const toLabel = formatMmDd(now);
+  const fromLabel = formatMmDd(now - (len - 1) * DAY, timeZone);
+  const toLabel = formatMmDd(now, timeZone);
 
   const bars = values.map((val, idx) => {
-    const label = formatMmDd(now - (len - 1 - idx) * DAY);
+    const label = formatMmDd(now - (len - 1 - idx) * DAY, timeZone);
     const heightPct = max > 0 ? (val > 0 ? Math.max(4, Math.round(val / max * 100)) : 0) : 0;
     const tip = `${label}: ${compact(val)}`;
     return `
@@ -631,9 +651,11 @@ function renderQuotas(report, t, now) {
     </section>`;
 }
 
-export function renderHtmlReport(report, { language = 'zh-CN' } = {}) {
+export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', timeZone = 'auto' } = {}) {
   const lang = ['en', 'zh-CN', 'zh-TW'].includes(language) ? language : 'zh-CN';
   const t = i18n[lang];
+  const themeObj = typeof theme === 'string' ? getTheme(theme) : (theme || getTheme('tokyo'));
+  const hv = themeObj.htmlVars || getTheme('tokyo').htmlVars;
   const r = report && typeof report === 'object' ? report : {};
   const now = Number.isFinite(r.now) ? r.now : Date.now();
   const sourceLabel = r.source === 'transcript'
@@ -647,7 +669,7 @@ export function renderHtmlReport(report, { language = 'zh-CN' } = {}) {
     : [
         renderKpis(r, t),
         renderConversation(r, t),
-        renderDailyChart(r, t, now),
+        renderDailyChart(r, t, now, timeZone),
         renderHourlyChart(r, t),
         renderModelsTable(r, t),
         renderQuotas(r, t, now),
@@ -661,18 +683,18 @@ export function renderHtmlReport(report, { language = 'zh-CN' } = {}) {
 <title>${esc(t.title)}</title>
 <style>
   :root {
-    --bg: #121315;
-    --surface: #1c1d1f;
-    --card: #242629;
-    --card-border: #383c44;
+    --bg: ${hv.bg};
+    --surface: #1c1d24;
+    --card: ${hv.card};
+    --card-border: #383c4c;
     --fg: #e1e3e7;
     --muted: #a3aab5;
-    --accent: #85a8ff;
-    --ok: #8bb19b;
-    --warn: #d7b079;
-    --danger: #e99b9b;
+    --accent: ${hv.accent};
+    --ok: ${hv.green};
+    --warn: ${hv.amber};
+    --danger: ${hv.red};
     --track: rgba(255, 255, 255, 0.08);
-    --purple: #b497e7;
+    --purple: ${hv.purple};
   }
   * { box-sizing: border-box; }
   body {
@@ -898,7 +920,7 @@ export function renderHtmlReport(report, { language = 'zh-CN' } = {}) {
     <header class="header">
       <h1>${esc(t.title)}</h1>
       <div class="header-meta">
-        <span>${esc(t.generated)}: ${esc(formatDateTime(now))}</span>
+        <span>${esc(t.generated)}: ${esc(formatDateTime(now, timeZone))}</span>
         <span class="badge">${esc(sourceLabel)}</span>
       </div>
     </header>

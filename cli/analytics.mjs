@@ -46,7 +46,7 @@ function extractSubagentIds(entry) {
   return ids;
 }
 
-export function inspectConversationTranscript(brainDir, conversationId, { maxBytes = 16 * 1024 * 1024, maxDepth = 5, maxDescendants = 32 } = {}) {
+export function inspectConversationTranscript(brainDir, conversationId, { maxBytes = 16 * 1024 * 1024, maxDepth = 5, maxDescendants = 32, timeZone = 'auto' } = {}) {
   if (typeof brainDir !== 'string' || !brainDir || typeof conversationId !== 'string' || !conversationId) {
     return null;
   }
@@ -176,7 +176,7 @@ export function inspectConversationTranscript(brainDir, conversationId, { maxByt
         const total = uncached + cacheRead + cacheWrite + output;
         const rawModel = cleanText(entry.model || 'unknown', 48) || 'unknown';
         const ts = typeof entry.created_at === 'string' ? Date.parse(entry.created_at) : NaN;
-        const day = Number.isFinite(ts) ? dayKey(ts) : '';
+        const day = Number.isFinite(ts) ? dayKey(ts, timeZone) : '';
         const usdRaw = pricing
           ? pricing.requestCostUsd({ model: rawModel, uncached, cacheRead, cacheWrite, output }, day)
           : 0;
@@ -270,7 +270,7 @@ export function analyzeQuotaPace(quotas, familyEvents, { now = Date.now() } = {}
   return result;
 }
 
-export function mergeModelStats(rawModelStats, pricing) {
+export function mergeModelStats(rawModelStats, pricing, { limit = 6 } = {}) {
   if (!rawModelStats || typeof rawModelStats !== 'object') return [];
   const groups = new Map();
   let grandTotal = 0;
@@ -310,7 +310,7 @@ export function mergeModelStats(rawModelStats, pricing) {
 
   return [...groups.values()]
     .sort((a, b) => b.tokens - a.tokens)
-    .slice(0, 6)
+    .slice(0, Math.max(1, limit))
     .map(group => ({
       name: group.name,
       tokens: group.tokens,

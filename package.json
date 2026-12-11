@@ -1,6 +1,6 @@
 {
   "name": "antigrative-dashboard-cli",
-  "version": "0.9.25-cli.1",
+  "version": "0.9.25-cli.2",
   "private": true,
   "description": "Standalone CLI edition of Antigrative Dashboard for Antigravity CLI (agy), derived from ATtacK030130/antigrative-dashboard",
   "license": "MIT",

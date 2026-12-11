@@ -8,10 +8,16 @@ import { inspectConversationTranscript } from './analytics.mjs';
 import { renderHtmlReport } from './html-report.mjs';
 import { dataDir, loadAll } from './ledger.mjs';
 import { savedLanguage, colorEnabled, asciiGlyphs } from './common.mjs';
+import { loadConfig, isValidTimezone } from './config.mjs';
+import { THEME_NAMES, BAR_STYLES, REPORT_STYLES } from './theme.mjs';
 
 const help = `Antigrative Dashboard usage details (Node.js 20+)
   --language en|zh-CN|zh-TW  Override shared desktop language preference
-  --watch                    Refresh every 2 seconds (Ctrl+C to exit)
+  --theme <name>             ${THEME_NAMES.join('|')}
+  --style <style>            ${REPORT_STYLES.join('|')}
+  --bar-style <style>        ${BAR_STYLES.join('|')}
+  --tz <auto|IANA>           Timezone for day/hour buckets (e.g. Asia/Shanghai)
+  --watch                    Refresh periodically (Ctrl+C to exit)
   --json                     Print aggregated numbers only
   --html [path]              Write a single-file HTML dashboard report
   --no-color                 Disable ANSI colors
@@ -28,15 +34,36 @@ try {
       opts.html = true;
       if (args[i + 1] && !args[i + 1].startsWith('--')) opts.htmlPath = args[++i];
     } else if (arg === '--language' && ['en', 'zh-CN', 'zh-TW'].includes(args[i + 1])) opts.language = args[++i];
+    else if (arg === '--theme' && THEME_NAMES.includes(args[i + 1])) opts.theme = args[++i];
+    else if (arg === '--style' && REPORT_STYLES.includes(args[i + 1])) opts.reportStyle = args[++i];
+    else if (arg === '--bar-style' && BAR_STYLES.includes(args[i + 1])) opts.barStyle = args[++i];
+    else if (arg === '--tz' && isValidTimezone(args[i + 1])) opts.timezone = args[++i];
     else throw new Error('Invalid option');
   }
 } catch { process.stdout.write(help); process.exit(1); }
+
+const baseCfg = loadConfig();
+const cfg = {
+  ...baseCfg,
+  ...(opts.theme ? { theme: opts.theme } : {}),
+  ...(opts.reportStyle ? { reportStyle: opts.reportStyle } : {}),
+  ...(opts.barStyle ? { barStyle: opts.barStyle } : {}),
+  ...(opts.timezone ? { timezone: opts.timezone } : {}),
+};
+
+const maxBytes = (cfg.limits?.maxTranscriptMb ?? 16) * 1024 * 1024;
+const maxFiles = cfg.limits?.maxTranscriptFiles ?? 200;
+const maxDepth = cfg.limits?.maxSubagentDepth ?? 5;
+const maxDescendants = cfg.limits?.maxSubagentDescendants ?? 32;
+const topModels = cfg.limits?.topModels ?? 6;
+const reportDays = cfg.limits?.reportDays ?? 14;
+const watchMs = cfg.limits?.watchIntervalMs ?? 2000;
 
 const color = !opts['no-color'] && colorEnabled() && process.stdout.isTTY !== false;
 const ascii = opts.ascii || (!opts.unicode && asciiGlyphs());
 const brainDir = process.env.AG_PULSE_CLI_BRAIN || join(homedir(), '.gemini', 'antigravity-cli', 'brain');
 const draw = async () => {
-  const latest = latestTranscriptInBrain(brainDir);
+  const latest = latestTranscriptInBrain(brainDir, { maxBytes });
   return usageText({
     conversationId: latest?.id || null,
     transcriptPath: latest?.transcriptPath || null,
@@ -44,18 +71,20 @@ const draw = async () => {
     language: opts.language,
     color,
     ascii,
+    config: cfg,
   });
 };
 if (opts.help) process.stdout.write(help);
 else if (opts.json) {
   const records = loadAll(dataDir(), { since: Date.now() - 31 * 86400000 });
-  const latest = latestTranscriptInBrain(brainDir);
-  const transcriptUsage = readLocalTranscriptUsage(brainDir, { currentId: latest?.id || null });
-  const routing = readTranscriptRouting(latest?.transcriptPath);
-  const conversationAnalysis = latest ? inspectConversationTranscript(brainDir, latest.id) : null;
-  const report = buildReport({ records, current: records[0] || null, transcriptUsage, routing, conversationAnalysis });
+  const latest = latestTranscriptInBrain(brainDir, { maxBytes });
+  const transcriptUsage = readLocalTranscriptUsage(brainDir, { currentId: latest?.id || null, maxBytes, maxFiles, timeZone: cfg.timezone });
+  const routing = readTranscriptRouting(latest?.transcriptPath, { maxBytes, topModels });
+  const conversationAnalysis = latest ? inspectConversationTranscript(brainDir, latest.id, { maxBytes, maxDepth, maxDescendants, timeZone: cfg.timezone }) : null;
+  const report = buildReport({ records, current: records[0] || null, transcriptUsage, routing, conversationAnalysis, timeZone: cfg.timezone, reportDays, topModels });
   process.stdout.write(JSON.stringify({
     source: report.source,
+    timeZone: report.timeZone,
     ranges: report.ranges,
     daily: report.daily,
     conversation: report.conversation,
@@ -65,13 +94,13 @@ else if (opts.json) {
   }) + '\n');
 } else if (opts.html) {
   const outPath = opts.htmlPath || join(dataDir(), 'usage-report.html');
-  const latest = latestTranscriptInBrain(brainDir);
-  const transcriptUsage = readLocalTranscriptUsage(brainDir, { currentId: latest?.id || null });
-  const routing = readTranscriptRouting(latest?.transcriptPath);
-  const conversationAnalysis = latest ? inspectConversationTranscript(brainDir, latest.id) : null;
+  const latest = latestTranscriptInBrain(brainDir, { maxBytes });
+  const transcriptUsage = readLocalTranscriptUsage(brainDir, { currentId: latest?.id || null, maxBytes, maxFiles, timeZone: cfg.timezone });
+  const routing = readTranscriptRouting(latest?.transcriptPath, { maxBytes, topModels });
+  const conversationAnalysis = latest ? inspectConversationTranscript(brainDir, latest.id, { maxBytes, maxDepth, maxDescendants, timeZone: cfg.timezone }) : null;
   const records = loadAll(dataDir(), { since: Date.now() - 31 * 86400000 });
-  const report = buildReport({ records, current: records[0] || null, isCurrent: !!latest, transcriptUsage, routing, conversationAnalysis });
-  const html = renderHtmlReport(report, { language: opts.language || await savedLanguage() || 'en' });
+  const report = buildReport({ records, current: records[0] || null, isCurrent: !!latest, transcriptUsage, routing, conversationAnalysis, timeZone: cfg.timezone, reportDays, topModels });
+  const html = renderHtmlReport(report, { language: opts.language || await savedLanguage() || 'en', theme: cfg.theme, timeZone: cfg.timezone });
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, html, 'utf8');
   process.stdout.write(`HTML report written: ${outPath}\n`);
@@ -80,5 +109,5 @@ else if (opts.json) {
   }
 } else if (opts.watch) {
   const tick = async () => process.stdout.write('\x1b[H\x1b[2J' + await draw() + '\n');
-  await tick(); setInterval(tick, 2000);
+  await tick(); setInterval(tick, watchMs);
 } else process.stdout.write(await draw() + '\n');

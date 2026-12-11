@@ -198,7 +198,9 @@ test('NO_COLOR and TERM=dumb disable foreground ANSI even when stdout is piped',
   assert.doesNotMatch(run(sample, ['--no-color']).stdout, /\x1b/);
   const env = { ...process.env }; delete env.NO_COLOR; env.TERM = 'xterm';
   const result = spawnSync(process.execPath, [script], { input: JSON.stringify(sample), encoding: 'utf8', env });
-  assert.match(result.stdout, /\x1b\[36m/); assert.doesNotMatch(result.stdout, /\x1b\[4[0-9]m/);
+  assert.match(result.stdout, /\x1b\[(?:36|38;2;[\d;]+)m/); assert.doesNotMatch(result.stdout, /\x1b\[4[0-9]m/);
+  const classic = spawnSync(process.execPath, [script, '--theme', 'default'], { input: JSON.stringify(sample), encoding: 'utf8', env });
+  assert.match(classic.stdout, /\x1b\[36m/); assert.doesNotMatch(classic.stdout, /\x1b\[4[0-9]m/);
 });
 
 test('language survives separate process runs and explicit override; preview writes no history', () => {

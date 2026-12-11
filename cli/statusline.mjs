@@ -3,6 +3,8 @@ import { normalize, conversationKey } from './metrics.mjs';
 import { render } from './render.mjs';
 import { dataDir, load, save, update, stats } from './ledger.mjs';
 import { readStdin, debug, savedPreferences, colorEnabled, isUsageTrigger, asciiGlyphs } from './common.mjs';
+import { loadConfig } from './config.mjs';
+import { THEME_NAMES, BAR_STYLES } from './theme.mjs';
 import { previewPayload, previewArgonPayload, previewStats } from './samples.mjs';
 
 const MAX_INPUT = 256 * 1024;
@@ -12,6 +14,8 @@ Reads the official statusLine JSON from stdin. No network or transcript access.
   --preview-argon            Render synthetic Gemini, Argon weekly and Claude/GPT quotas
   --language en|zh-CN|zh-TW  Override shared desktop language preference
   --width 1..500             Override terminal columns
+  --theme <name>             ${THEME_NAMES.join('|')}
+  --bar-style <style>        ${BAR_STYLES.join('|')}
   --details                  Include capacity and current request token counts
   --no-color                 Disable ANSI (also honors NO_COLOR and TERM=dumb)
   --ascii | --unicode        Force ASCII-only symbols (hollow boxes in the legacy Windows
@@ -37,6 +41,14 @@ function options(args) {
       const value = Number(args[++i]);
       if (!Number.isInteger(value) || value < 1 || value > 500) throw new Error('Invalid option');
       result.width = value;
+    } else if (arg === '--theme') {
+      const value = args[++i];
+      if (!THEME_NAMES.includes(value)) throw new Error('Invalid option');
+      result.theme = value;
+    } else if (arg === '--bar-style') {
+      const value = args[++i];
+      if (!BAR_STYLES.includes(value)) throw new Error('Invalid option');
+      result.barStyle = value;
     } else throw new Error('Invalid option');
   }
   return result;
@@ -45,12 +57,15 @@ function options(args) {
 async function doctor() {
   const rows = []; let failed = false;
   const check = (name, ok, detail = '') => { failed ||= !ok; rows.push(`${ok ? 'OK  ' : 'FAIL'} ${name}${detail ? '  ' + detail : ''}`); };
+  const cfg = loadConfig();
   check('node', Number(process.versions.node.split('.')[0]) >= 20, process.version);
   check('platform', true, `${process.platform}/${process.arch}${process.platform === 'android' ? ' (Termux: Linux paths)' : ''}`);
   check('Intl.Segmenter', true, typeof Intl.Segmenter === 'function' ? 'available' : 'missing (code-point fallback)');
   try { const { platformPaths } = await import('../compat/platform.mjs'); platformPaths(); check('desktop paths', true); }
   catch { check('desktop paths', false, 'unsupported platform'); }
   check('language', true, (await savedPreferences()).language || 'not saved (en)');
+  check('theme', true, `${cfg.theme} · bar=${cfg.barStyle} · report=${cfg.reportStyle} · hook=${cfg.hookBaseColor}`);
+  check('timezone', true, cfg.timezone);
   check('symbols', true, `${asciiGlyphs() ? 'ASCII (legacy console detected; --unicode to override)' : 'Unicode'}`);
   try {
     const { mkdirSync, writeFileSync, rmSync } = await import('node:fs');
@@ -59,9 +74,9 @@ async function doctor() {
     const probe = join(dir, `.doctor-${process.pid}.tmp`); writeFileSync(probe, '1'); rmSync(probe, { force: true });
     check('ledger', true, 'writable');
   } catch { check('ledger', false, 'data directory is not writable'); }
-  try { render(normalize(previewPayload()), { color: false, width: 40, stats: previewStats() }); check('render', true); }
+  try { render(normalize(previewPayload()), { color: false, width: 40, stats: previewStats(), theme: cfg.theme, barStyle: cfg.barStyle }); check('render', true); }
   catch { check('render', false); }
-  check('#usage trigger', isUsageTrigger('＃用量') && isUsageTrigger(' #U ') && !isUsageTrigger('#usage of this API'));
+  check('#usage trigger', isUsageTrigger('＃用量', cfg.triggers) && isUsageTrigger(' #U ', cfg.triggers) && !isUsageTrigger('#usage of this API', cfg.triggers));
   process.stdout.write(rows.join('\n') + '\n');
   process.exitCode = failed ? 1 : 0;
 }
@@ -73,6 +88,7 @@ if (opts?.help) process.stdout.write(help);
 else if (opts?.doctor) await doctor();
 else if (opts) {
   try {
+    const cfg = loadConfig();
     const isPreview = !!(opts.preview || opts['preview-argon']);
     const payload = opts['preview-argon'] ? previewArgonPayload() : opts.preview ? previewPayload() : await readStdin(MAX_INPUT);
     const metrics = normalize(payload);
@@ -82,9 +98,9 @@ else if (opts) {
         const key = conversationKey(payload.conversation_id || payload.session_id);
         if (key) {
           const dir = dataDir();
-          const { record, dirty } = update(load(dir, key), metrics, key);
+          const { record, dirty } = update(load(dir, key), metrics, key, Date.now(), { timeZone: cfg.timezone });
           if (dirty) save(dir, record);
-          summary = stats(record);
+          summary = stats(record, Date.now(), { timeZone: cfg.timezone });
         }
       } catch { debug('ledger'); }
     }
@@ -93,11 +109,21 @@ else if (opts) {
     }
     const prefs = await savedPreferences();
     const language = opts.language || prefs.language || 'en';
+    const mergedHidden = [...new Set([...(prefs.barHidden || []), ...(cfg.hidden || [])])];
     process.stdout.write((opts.json ? JSON.stringify(metrics) : render(metrics, {
-      language, width: opts.width || metrics.width, details: opts.details, stats: summary, hint: !opts['no-hint'],
+      language,
+      width: opts.width || metrics.width,
+      details: !!(opts.details || cfg.details),
+      stats: summary,
+      hint: !opts['no-hint'] && !mergedHidden.includes('hint'),
       ascii: opts.ascii || (!opts.unicode && asciiGlyphs()),
       cacheRateMode: prefs.cacheRateMode || 'avg',
-      barHidden: prefs.barHidden || [],
+      barHidden: mergedHidden,
+      theme: opts.theme || cfg.theme,
+      barStyle: opts.barStyle || cfg.barStyle,
+      separator: cfg.separator,
+      thresholds: cfg.thresholds,
+      barWidths: cfg.barWidths,
       // Common light-background palette hints; never probe or alter the terminal.
       lightBackground: /(?:^|;)(?:7|15)$/.test(process.env.COLORFGBG || ''),
       color: !opts['no-color'] && colorEnabled(),

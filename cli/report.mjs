@@ -2,11 +2,13 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { dataDir, load, loadAll, stats, dayKey, bucket, estimateDayCost } from './ledger.mjs';
+import { dataDir, load, loadAll, stats, dayKey, mmddKey, hourOf, bucket, estimateDayCost } from './ledger.mjs';
 import { conversationKey, compact, percentage, money, duration, countdown, cacheRate, cleanText } from './metrics.mjs';
-import { displayWidth, truncate, groupQuotas, quotaCode } from './render.mjs';
+import { displayWidth, truncate, groupQuotas, quotaCode, contextCode } from './render.mjs';
 import { savedLanguage, TRIGGERS, toAscii, asciiGlyphs } from './common.mjs';
 import { inspectConversationTranscript, analyzeQuotaPace, mergeModelStats } from './analytics.mjs';
+import { loadConfig } from './config.mjs';
+import { THEMES, getTheme, renderBarStrings, renderSegmentedBar, renderHeatSparkline, renderRailCard } from './theme.mjs';
 
 let _pricing = null;
 function getPricing() {
@@ -21,50 +23,54 @@ function getPricing() {
 }
 
 const DAY = 86400000;
-const words = {
-  en: { title: 'Usage details', current: 'Current conversation', recent: 'Most recent conversation',
-    none: 'No usage recorded yet; statistics start once the status line sees a reply.',
-    missing: 'This conversation has no recorded usage yet.', tokens: 'Tokens', total: 'total', cache: 'Cache', hit: 'hit',
-    read: 'read', request: 'last request', speed: 'Speed', generating: 'generating', cost: 'Cost', context: 'Context',
-    capacity: 'capacity', lastTurn: 'Last turn', turn: 'This turn', observed: 'cache and speed cover requests seen by the plugin',
-    local: 'This device', localNote: 'counted by the plugin', localTranscriptNote: 'from local transcripts (incl. cache)',
-    withCache: 'incl. cache', today: 'Today', week: '7 days', fortnight: '14 days', month: '30 days',
-    conversations: 'Conv.', daily: '14 days', trend: '14d trend', peak: 'peak', models: 'Models · 7 days', quota: 'Quota', weekWindow: 'week', disabled: 'Unavailable',
-    now: 'just now', minutes: n => `${n}m ago`, hours: n => `${n}h ago`, days: n => `${n}d ago`,
-    routing: 'Model routing', calls: n => `${n} calls`, callUnit: 'x', path: 'Path',
-    compactions: n => `${n} compactions`, composition: 'Mix', user: 'User', assistant: 'Reply', tool: 'Tool', system: 'Sys',
-    subagents: 'Subagents', hourly: '24h dist', paceComfortable: 'Comfortable', paceTight: 'Tight', paceEarly: 'Runs out', fullEst: 'full',
-    footer: `${TRIGGERS.join(' · ')}  answered locally, no model call or quota` },
-  'zh-CN': { title: '用量详情', current: '当前会话', recent: '最近会话',
-    none: '暂无用量记录；状态栏看到第一次回复后开始统计。',
-    missing: '当前会话尚无用量记录。', tokens: 'Token', total: '合计', cache: '缓存', hit: '命中',
-    read: '读取', request: '本次请求', speed: '速率', generating: '生成', cost: '花费', context: '上下文',
-    capacity: '容量', lastTurn: '上轮', turn: '本轮', observed: '缓存与速率只统计插件观察到的请求',
-    local: '本机统计', localNote: '插件观察到的增量', localTranscriptNote: '基于本机日志（含缓存读取）',
-    withCache: '含缓存', today: '今天', week: '近 7 天', fortnight: '近 14 天', month: '近 30 天',
-    conversations: '会话', daily: '近 14 天', trend: '14日趋势', peak: '峰', models: '模型 · 近 7 天', quota: '额度', weekWindow: '周', disabled: '不可用',
-    now: '刚刚', minutes: n => `${n} 分钟前`, hours: n => `${n} 小时前`, days: n => `${n} 天前`,
-    routing: '模型路由', calls: n => `当前会话 · 共 ${n} 次调用`, callUnit: '次', path: '轨迹',
-    compactions: n => `${n} 次压缩`, composition: '构成', user: '用户', assistant: '回复', tool: '工具', system: '系统',
-    subagents: '子代理', hourly: '24h时段', paceComfortable: '宽裕', paceTight: '偏紧', paceEarly: '提前用尽', fullEst: '满额',
-    footer: `${TRIGGERS.join(' · ')}  本地响应，不调用模型、不消耗额度` },
-  'zh-TW': { title: '用量詳情', current: '目前對話', recent: '最近對話',
-    none: '尚無用量紀錄；狀態列看到第一次回覆後開始統計。',
-    missing: '目前對話尚無用量紀錄。', tokens: 'Token', total: '合計', cache: '快取', hit: '命中',
-    read: '讀取', request: '本次請求', speed: '速率', generating: '生成', cost: '花費', context: '上下文',
-    capacity: '容量', lastTurn: '上輪', turn: '本輪', observed: '快取與速率僅統計外掛觀察到的請求',
-    local: '本機統計', localNote: '外掛觀察到的增量', localTranscriptNote: '基於本機日誌（含快取讀取）',
-    withCache: '含快取', today: '今天', week: '近 7 天', fortnight: '近 14 天', month: '近 30 天',
-    conversations: '對話', daily: '近 14 天', trend: '14日趨勢', peak: '峰', models: '模型 · 近 7 天', quota: '配額', weekWindow: '週', disabled: '無法使用',
-    now: '剛剛', minutes: n => `${n} 分鐘前`, hours: n => `${n} 小時前`, days: n => `${n} 天前`,
-    routing: '模型路由', calls: n => `目前對話 · 共 ${n} 次呼叫`, callUnit: '次', path: '軌跡',
-    compactions: n => `${n} 次壓縮`, composition: '構成', user: '用戶', assistant: '回覆', tool: '工具', system: '系統',
-    subagents: '子代理', hourly: '24h時段', paceComfortable: '寬裕', paceTight: '偏緊', paceEarly: '提前用盡', fullEst: '滿額',
-    footer: `${TRIGGERS.join(' · ')}  本機回應，不呼叫模型、不消耗配額` },
+const makeWords = (triggers = TRIGGERS, reportDays = 14) => {
+  const triggerList = Array.isArray(triggers) && triggers.length ? triggers : TRIGGERS;
+  const days = Number.isInteger(reportDays) && reportDays > 0 ? reportDays : 14;
+  return {
+    en: { title: 'Usage details', current: 'Current conversation', recent: 'Most recent conversation',
+      none: 'No usage recorded yet; statistics start once the status line sees a reply.',
+      missing: 'This conversation has no recorded usage yet.', tokens: 'Tokens', total: 'total', cache: 'Cache', hit: 'hit',
+      read: 'read', request: 'last request', speed: 'Speed', generating: 'generating', cost: 'Cost', context: 'Context',
+      capacity: 'capacity', lastTurn: 'Last turn', turn: 'This turn', observed: 'cache and speed cover requests seen by the plugin',
+      local: 'This device', localNote: 'counted by the plugin', localTranscriptNote: 'from local transcripts (incl. cache)',
+      withCache: 'incl. cache', today: 'Today', week: '7 days', fortnight: `${days} days`, month: '30 days',
+      conversations: 'Conv.', daily: `${days} days`, trend: `${days}d trend`, peak: 'peak', models: 'Models · 7 days', quota: 'Quota', weekWindow: 'week', disabled: 'Unavailable',
+      now: 'just now', minutes: n => `${n}m ago`, hours: n => `${n}h ago`, days: n => `${n}d ago`,
+      routing: 'Model routing', calls: n => `${n} calls`, callUnit: 'x', path: 'Path',
+      compactions: n => `${n} compactions`, composition: 'Mix', user: 'User', assistant: 'Reply', tool: 'Tool', system: 'Sys',
+      subagents: 'Subagents', hourly: '24h dist', paceComfortable: 'Comfortable', paceTight: 'Tight', paceEarly: 'Runs out', fullEst: 'full',
+      footer: `${triggerList.join(' · ')}  answered locally, no model call or quota` },
+    'zh-CN': { title: '用量详情', current: '当前会话', recent: '最近会话',
+      none: '暂无用量记录；状态栏看到第一次回复后开始统计。',
+      missing: '当前会话尚无用量记录。', tokens: 'Token', total: '合计', cache: '缓存', hit: '命中',
+      read: '读取', request: '本次请求', speed: '速率', generating: '生成', cost: '花费', context: '上下文',
+      capacity: '容量', lastTurn: '上轮', turn: '本轮', observed: '缓存与速率只统计插件观察到的请求',
+      local: '本机统计', localNote: '插件观察到的增量', localTranscriptNote: '基于本机日志（含缓存读取）',
+      withCache: '含缓存', today: '今天', week: '近 7 天', fortnight: `近 ${days} 天`, month: '近 30 天',
+      conversations: '会话', daily: `近 ${days} 天`, trend: `${days}日趋势`, peak: '峰', models: '模型 · 近 7 天', quota: '额度', weekWindow: '周', disabled: '不可用',
+      now: '刚刚', minutes: n => `${n} 分钟前`, hours: n => `${n} 小时前`, days: n => `${n} 天前`,
+      routing: '模型路由', calls: n => `当前会话 · 共 ${n} 次调用`, callUnit: '次', path: '轨迹',
+      compactions: n => `${n} 次压缩`, composition: '构成', user: '用户', assistant: '回复', tool: '工具', system: '系统',
+      subagents: '子代理', hourly: '24h时段', paceComfortable: '宽裕', paceTight: '偏紧', paceEarly: '提前用尽', fullEst: '满额',
+      footer: `${triggerList.join(' · ')}  本地响应，不调用模型、不消耗额度` },
+    'zh-TW': { title: '用量詳情', current: '目前對話', recent: '最近對話',
+      none: '尚無用量紀錄；狀態列看到第一次回覆後開始統計。',
+      missing: '目前對話尚無用量紀錄。', tokens: 'Token', total: '合計', cache: '快取', hit: '命中',
+      read: '讀取', request: '本次請求', speed: '速率', generating: '生成', cost: '花費', context: '上下文',
+      capacity: '容量', lastTurn: '上輪', turn: '本輪', observed: '快取與速率僅統計外掛觀察到的請求',
+      local: '本機統計', localNote: '外掛觀察到的增量', localTranscriptNote: '基於本機日誌（含快取讀取）',
+      withCache: '含快取', today: '今天', week: '近 7 天', fortnight: `近 ${days} 天`, month: '近 30 天',
+      conversations: '對話', daily: `近 ${days} 天`, trend: `${days}日趨勢`, peak: '峰', models: '模型 · 近 7 天', quota: '配額', weekWindow: '週', disabled: '無法使用',
+      now: '剛剛', minutes: n => `${n} 分鐘前`, hours: n => `${n} 小時前`, days: n => `${n} 天前`,
+      routing: '模型路由', calls: n => `目前對話 · 共 ${n} 次呼叫`, callUnit: '次', path: '軌跡',
+      compactions: n => `${n} 次壓縮`, composition: '構成', user: '用戶', assistant: '回覆', tool: '工具', system: '系統',
+      subagents: '子代理', hourly: '24h時段', paceComfortable: '寬裕', paceTight: '偏緊', paceEarly: '提前用盡', fullEst: '滿額',
+      footer: `${triggerList.join(' · ')}  本機回應，不呼叫模型、不消耗配額` },
+  };
 };
 
-export function aggregate(records, now, days) {
-  const from = dayKey(now - (days - 1) * DAY), to = dayKey(now);
+export function aggregate(records, now, days, { timeZone = 'auto' } = {}) {
+  const from = dayKey(now - (days - 1) * DAY, timeZone), to = dayKey(now, timeZone);
   const total = { ...bucket(), estCost: 0, conversations: 0, models: {} };
   for (const record of records) {
     let active = false;
@@ -84,9 +90,9 @@ export function aggregate(records, now, days) {
   return total;
 }
 
-export function daily(records, now, days = 14) {
+export function daily(records, now, days = 14, { timeZone = 'auto' } = {}) {
   return Array.from({ length: days }, (_, index) => {
-    const key = dayKey(now - (days - 1 - index) * DAY);
+    const key = dayKey(now - (days - 1 - index) * DAY, timeZone);
     return records.reduce((sum, record) => sum + (Number(record.days?.[key]?.input) || 0) + (Number(record.days?.[key]?.output) || 0), 0);
   });
 }
@@ -101,7 +107,7 @@ export function sparkline(values, ascii = false, { sqrt = false } = {}) {
   }).join('');
 }
 
-const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 export function brainDirFromTranscript(transcriptPath) {
   if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
   const match = transcriptPath.match(/^(.*[/\\]brain)[/\\][^/\\]+[/\\]/i);
@@ -116,7 +122,7 @@ function formatRoutedModel(raw, pricing) {
   return parsed.tier ? `${parsed.fullName} (${parsed.tier})` : parsed.fullName;
 }
 
-export function latestTranscriptInBrain(brainDir) {
+export function latestTranscriptInBrain(brainDir, { maxBytes = DEFAULT_MAX_BYTES } = {}) {
   if (typeof brainDir !== 'string' || !brainDir) return null;
   try {
     let best = null;
@@ -124,7 +130,7 @@ export function latestTranscriptInBrain(brainDir) {
       const file = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
       let st;
       try { st = statSync(file); } catch { continue; }
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_TRANSCRIPT_BYTES) continue;
+      if (!st.isFile() || st.size <= 0 || st.size > maxBytes) continue;
       if (!best || st.mtimeMs > best.mtimeMs) {
         best = { id, transcriptPath: file, mtimeMs: st.mtimeMs };
       }
@@ -135,13 +141,13 @@ export function latestTranscriptInBrain(brainDir) {
   }
 }
 
-export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays = 31, currentId = null } = {}) {
+export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays = 31, currentId = null, maxBytes = DEFAULT_MAX_BYTES, maxFiles = 200, timeZone = 'auto' } = {}) {
   if (typeof brainDir !== 'string' || !brainDir) return null;
   try {
     const pricing = getPricing();
-    const minDay = dayKey(now - (maxDays - 1) * DAY);
-    const maxDay = dayKey(now);
-    const weekMinDay = dayKey(now - 6 * DAY);
+    const minDay = dayKey(now - (maxDays - 1) * DAY, timeZone);
+    const maxDay = dayKey(now, timeZone);
+    const weekMinDay = dayKey(now - 6 * DAY, timeZone);
     const cutoffMs = now - maxDays * DAY;
     const days = {};
     const hourly = new Array(24).fill(0);
@@ -153,12 +159,12 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
       let st;
       try { st = statSync(file); } catch { continue; }
       const isCurrent = Boolean(currentId && id === currentId);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_TRANSCRIPT_BYTES) continue;
+      if (!st.isFile() || st.size <= 0 || st.size > maxBytes) continue;
       if (!isCurrent && st.mtimeMs < cutoffMs) continue;
       candidates.push({ id, file, mtimeMs: st.mtimeMs, isCurrent });
     }
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const selected = candidates.slice(0, 200);
+    const selected = candidates.slice(0, Math.max(1, maxFiles));
     if (currentId && !selected.some(c => c.isCurrent)) {
       const cur = candidates.find(c => c.isCurrent);
       if (cur) selected.push(cur);
@@ -172,7 +178,7 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
         if (!entry || entry.type !== 'PLANNER_RESPONSE' || typeof entry.created_at !== 'string') continue;
         const ts = Date.parse(entry.created_at);
         if (!Number.isFinite(ts)) continue;
-        const day = dayKey(ts);
+        const day = dayKey(ts, timeZone);
         const uncached = Number(entry.input_tokens) || 0;
         const cacheRead = Number(entry.cache_read_tokens) || 0;
         const cacheWrite = Number(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens) || 0;
@@ -191,7 +197,7 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
           currentConv.requests += 1;
         }
         if (day >= weekMinDay && day <= maxDay) {
-          hourly[new Date(ts).getHours()] += total;
+          hourly[hourOf(ts, timeZone)] += total;
           familyEvents.push({ ts, family: pricing ? pricing.quotaFamily(rawModel) : null, tokens: total, cost: usd });
         }
         if (day < minDay || day > maxDay) continue;
@@ -220,8 +226,8 @@ export function readLocalTranscriptUsage(brainDir, { now = Date.now(), maxDays =
   }
 }
 
-function aggregateTranscriptDays(daysMap, now, spanDays) {
-  const from = dayKey(now - (spanDays - 1) * DAY), to = dayKey(now);
+function aggregateTranscriptDays(daysMap, now, spanDays, { timeZone = 'auto' } = {}) {
+  const from = dayKey(now - (spanDays - 1) * DAY, timeZone), to = dayKey(now, timeZone);
   let uncached = 0, cacheRead = 0, cacheWrite = 0, output = 0, total = 0, estCost = 0, requests = 0;
   const convs = new Set();
   const models = {};
@@ -250,11 +256,11 @@ function aggregateTranscriptDays(daysMap, now, spanDays) {
   return { input: uncached, output, total, cacheRead, cacheWrite, cacheBase: uncached + cacheRead + cacheWrite, cost: 0, estCost, requests, conversations: convs.size, models, modelStats };
 }
 
-export function readTranscriptRouting(transcriptPath) {
+export function readTranscriptRouting(transcriptPath, { maxBytes = DEFAULT_MAX_BYTES, topModels = 6 } = {}) {
   if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
   try {
     const st = statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_TRANSCRIPT_BYTES) return null;
+    if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
     const raw = readFileSync(transcriptPath, 'utf8');
     const counts = new Map();
     const runs = [];
@@ -273,34 +279,37 @@ export function readTranscriptRouting(transcriptPath) {
       else runs.push({ model, count: 1 });
     }
     if (!totalCalls) return null;
-    const models = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([model, calls]) => ({ model, calls }));
+    const models = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, Math.max(1, topModels)).map(([model, calls]) => ({ model, calls }));
     return { totalCalls, models, runs };
   } catch {
     return null;
   }
 }
 
-export function buildReport({ records, current = null, isCurrent = false, now = Date.now(), routing = null, transcriptUsage = null, conversationAnalysis = null }) {
-  const summary = current ? stats(current, now) : null;
+export function buildReport({ records, current = null, isCurrent = false, now = Date.now(), routing = null, transcriptUsage = null, conversationAnalysis = null, timeZone = 'auto', reportDays = 14, topModels = 6 } = {}) {
+  const summary = current ? stats(current, now, { timeZone }) : null;
   const quotaSource = current?.quotas ? current : records.find(record => record.quotas);
   const tDays = transcriptUsage?.days && Object.keys(transcriptUsage.days).length ? transcriptUsage.days : null;
+  const daysCount = Number.isInteger(reportDays) && reportDays > 0 ? reportDays : 14;
   const ranges = tDays ? {
-    today: aggregateTranscriptDays(tDays, now, 1),
-    week: aggregateTranscriptDays(tDays, now, 7),
-    fortnight: aggregateTranscriptDays(tDays, now, 14),
-    month: aggregateTranscriptDays(tDays, now, 30),
+    today: aggregateTranscriptDays(tDays, now, 1, { timeZone }),
+    week: aggregateTranscriptDays(tDays, now, 7, { timeZone }),
+    fortnight: aggregateTranscriptDays(tDays, now, daysCount, { timeZone }),
+    month: aggregateTranscriptDays(tDays, now, 30, { timeZone }),
   } : {
-    today: aggregate(records, now, 1),
-    week: aggregate(records, now, 7),
-    fortnight: aggregate(records, now, 14),
-    month: aggregate(records, now, 30),
+    today: aggregate(records, now, 1, { timeZone }),
+    week: aggregate(records, now, 7, { timeZone }),
+    fortnight: aggregate(records, now, daysCount, { timeZone }),
+    month: aggregate(records, now, 30, { timeZone }),
   };
   const dailySeries = tDays
-    ? Array.from({ length: 14 }, (_, index) => tDays[dayKey(now - (13 - index) * DAY)]?.total || 0)
-    : daily(records, now, 14);
+    ? Array.from({ length: daysCount }, (_, index) => tDays[dayKey(now - (daysCount - 1 - index) * DAY, timeZone)]?.total || 0)
+    : daily(records, now, daysCount, { timeZone });
   return {
     now, isCurrent, hasData: records.length > 0 || !!current || !!tDays,
     source: tDays ? 'transcript' : 'ledger',
+    timeZone,
+    reportDays: daysCount,
     currentTranscript: transcriptUsage?.currentConv || null,
     conversationAnalysis,
     conversation: current && {
@@ -313,7 +322,7 @@ export function buildReport({ records, current = null, isCurrent = false, now = 
     ranges,
     daily: dailySeries,
     hourly: transcriptUsage?.hourly || null,
-    mergedModels: tDays ? mergeModelStats(ranges.week.modelStats, getPricing()) : null,
+    mergedModels: tDays ? mergeModelStats(ranges.week.modelStats, getPricing(), { limit: topModels }) : null,
     quotas: quotaSource?.quotas || null, quotaModel: quotaSource?.modelId || quotaSource?.model || null,
     quotaPace: (quotaSource?.quotas && transcriptUsage?.familyEvents)
       ? analyzeQuotaPace(quotaSource.quotas, transcriptUsage.familyEvents, { now })
@@ -321,12 +330,32 @@ export function buildReport({ records, current = null, isCurrent = false, now = 
   };
 }
 
-export function renderReport(report, { language = 'en', color = false, ascii = false } = {}) {
-  const w = words[language] || words.en;
-  const c = (text, code = 39, bold = false) => color ? `\x1b[${bold ? '1;' : ''}${code}m${text}\x1b[0m` : text;
-  const dim = text => color ? `\x1b[2m${text}\x1b[0m` : text;
-  const pad = (text, width) => text + ' '.repeat(Math.max(0, width - displayWidth(text.replace(/\x1b\[[\d;]*m/g, ''))));
-  const row = (label, value) => `  ${pad(label, 10)}${value}`;
+export function renderReport(report, {
+  language = 'en',
+  color = false,
+  ascii = false,
+  theme = 'default',
+  barStyle = 'block',
+  reportStyle = 'plain',
+  thresholds = { contextWarn: 60, contextDanger: 90, quotaGood: 70, quotaWarn: 30 },
+  barWidths = { context: 8, quota: 5, model: 10 },
+  triggers = TRIGGERS,
+  timeZone = report.timeZone || 'auto',
+  width = 58,
+} = {}) {
+  const daysCount = report.reportDays || (Array.isArray(report.daily) && report.daily.length) || 14;
+  const w = makeWords(triggers, daysCount)[language] || makeWords(triggers, daysCount).en;
+  const t = typeof theme === 'string' ? getTheme(theme) : (theme || THEMES.default);
+  const isDefaultTheme = t.name === 'default';
+  const isCard = reportStyle === 'card';
+  const baseText = isDefaultTheme ? 39 : t.text;
+  const c = (text, code = baseText, bold = false) => color ? `\x1b[${bold ? '1;' : ''}${code}m${text}\x1b[0m` : text;
+  const dim = text => {
+    if (!color) return text;
+    return isDefaultTheme ? `\x1b[2m${text}\x1b[0m` : `\x1b[${t.muted}m${text}\x1b[0m`;
+  };
+  const pad = (text, targetW) => text + ' '.repeat(Math.max(0, targetW - displayWidth(text.replace(/\x1b\[[\d;]*m/g, ''))));
+  const row = (label, value) => `${isCard ? '' : '  '}${pad(label, 10)}${value}`;
   const ago = time => {
     const minutes = Math.floor((report.now - time) / 60000);
     return minutes < 1 ? w.now : minutes < 60 ? w.minutes(minutes) : minutes < 1440 ? w.hours(Math.floor(minutes / 60)) : w.days(Math.floor(minutes / 1440));
@@ -337,121 +366,176 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
     turn.tps !== null ? `≈${Math.round(turn.tps)} tok/s` : null,
     duration(turn.elapsed), turn.cost ? money(turn.cost, turn.costEstimated) : null,
   ].filter(Boolean).join(' · ');
-  const lines = [c(`Antigrative Dashboard · ${w.title}`, 36, true), dim('─'.repeat(44))];
+
+  const paintBar = (pct, barWidth, fillCode) => {
+    const { filled, empty } = renderBarStrings(pct, barWidth, { style: barStyle, ascii });
+    return `${filled ? c(filled, fillCode) : ''}${empty ? dim(empty) : ''}`;
+  };
+
+  const out = [];
+  if (isCard) {
+    out.push(c(`${ascii ? '* ' : '◈ '}Antigrative Dashboard · ${w.title}`, t.primary, true));
+  } else {
+    out.push(c(`Antigrative Dashboard · ${w.title}`, t.primary, true), dim('─'.repeat(44)));
+  }
+
+  const pushSection = (title, subtitle, bodyLines) => {
+    if (!bodyLines.length) return;
+    if (isCard) {
+      out.push(...renderRailCard(title, subtitle, bodyLines, { width, theme: t, color, ascii }));
+    } else {
+      out.push(c(title, baseText, true) + (subtitle ? dim(subtitle) : ''));
+      out.push(...bodyLines);
+    }
+  };
 
   const conversation = report.conversation;
-  if (!report.hasData) lines.push(w.none);
-  else if (!conversation) lines.push(w.missing);
-  else {
-    lines.push(c(`${report.isCurrent ? w.current : w.recent}`, 39, true) + dim(` · ${truncate(conversation.model || '--', 32)}`));
+  if (!report.hasData) {
+    out.push(isCard ? `  ${w.none}` : w.none);
+  } else if (!conversation) {
+    out.push(isCard ? `  ${w.missing}` : w.missing);
+  } else {
+    const convLines = [];
     const totals = conversation.totals || {};
     const ct = report.currentTranscript && report.currentTranscript.requests > 0 ? report.currentTranscript : null;
     const observed = conversation.observed;
     if (ct) {
-      lines.push(row(w.tokens, `↑${c(compact(ct.uncached), 39, true)} · ↓${c(compact(ct.output), 39, true)}${dim(` · ${w.withCache} ${compact(ct.total)}`)}`));
+      convLines.push(row(w.tokens, `↑${c(compact(ct.uncached), baseText, true)} · ↓${c(compact(ct.output), baseText, true)}${dim(` · ${w.withCache} ${compact(ct.total)}`)}`));
       const ctBase = ct.uncached + ct.cacheRead + (ct.cacheWrite || 0);
       const ctHit = ctBase > 0 ? ct.cacheRead / ctBase * 100 : null;
-      lines.push(row(w.cache, [
-        ctHit !== null ? `${w.hit} ${c(percentage(ctHit), 35, true)}${dim(` (${w.read} ${compact(ct.cacheRead)} / ${compact(ctBase)})`)}` : `${w.hit} --`,
+      convLines.push(row(w.cache, [
+        ctHit !== null ? `${w.hit} ${c(percentage(ctHit), t.cache, true)}${dim(` (${w.read} ${compact(ct.cacheRead)} / ${compact(ctBase)})`)}` : `${w.hit} --`,
         conversation.requestRate !== null ? dim(`${w.request} ${percentage(conversation.requestRate)}`) : null,
       ].filter(Boolean).join(' · ')));
     } else {
       const sum = totals.input !== null && totals.input !== undefined && totals.output !== null && totals.output !== undefined ? totals.input + totals.output : null;
-      lines.push(row(w.tokens, `↑${c(compact(totals.input ?? null), 39, true)} · ↓${c(compact(totals.output ?? null), 39, true)}${sum !== null ? dim(` · ${w.total} ${compact(sum)}`) : ''}`));
+      convLines.push(row(w.tokens, `↑${c(compact(totals.input ?? null), baseText, true)} · ↓${c(compact(totals.output ?? null), baseText, true)}${sum !== null ? dim(` · ${w.total} ${compact(sum)}`) : ''}`));
       const hit = conversation.session.cacheRate;
-      lines.push(row(w.cache, [
-        hit !== null ? `${w.hit} ${c(percentage(hit), 35, true)}${dim(` (${w.read} ${compact(observed.cacheRead)} / ${compact(observed.cacheBase)})`)}` : `${w.hit} --`,
+      convLines.push(row(w.cache, [
+        hit !== null ? `${w.hit} ${c(percentage(hit), t.cache, true)}${dim(` (${w.read} ${compact(observed.cacheRead)} / ${compact(observed.cacheBase)})`)}` : `${w.hit} --`,
         conversation.requestRate !== null ? dim(`${w.request} ${percentage(conversation.requestRate)}`) : null,
       ].filter(Boolean).join(' · ')));
     }
     const tps = conversation.session.tps;
-    lines.push(row(w.speed, `${tps !== null ? c(`≈${Math.round(tps)} tok/s`, 36, true) : '--'}${conversation.genMs ? dim(` · ${w.generating} ${duration(conversation.genMs)}`) : ''}`));
+    convLines.push(row(w.speed, `${tps !== null ? c(`≈${Math.round(tps)} tok/s`, t.accent, true) : '--'}${conversation.genMs ? dim(` · ${w.generating} ${duration(conversation.genMs)}`) : ''}`));
     const convCost = totals.cost || (ct ? ct.cost : 0) || conversation.session?.cost || 0;
     const convCostEst = totals.cost ? totals.estimated : (ct ? true : conversation.session?.costEstimated === true);
-    if (convCost) lines.push(row(w.cost, c(money(convCost, convCostEst), 33)));
+    if (convCost) convLines.push(row(w.cost, c(money(convCost, convCostEst), t.cost)));
     const context = conversation.context || {};
     if (context.usedPercentage !== null && context.usedPercentage !== undefined) {
+      const ctxColor = contextCode(context.usedPercentage, thresholds, t);
+      const ctxBar = isCard ? ` ${paintBar(context.usedPercentage, barWidths?.context ?? 8, ctxColor)}` : '';
       const compCount = report.conversationAnalysis?.compactions || 0;
       const compBadge = compCount > 0 ? dim(` · ${ascii ? '[C]' : '🗜'} ${w.compactions(compCount)}`) : '';
-      lines.push(row(w.context, `${percentage(context.usedPercentage)}${context.capacity ? dim(` · ${w.capacity} ${compact(context.capacity)}`) : ''}${compBadge}`));
+      convLines.push(row(w.context, `${c(percentage(context.usedPercentage), isCard ? ctxColor : baseText, isCard)}${ctxBar}${context.capacity ? dim(` · ${w.capacity} ${compact(context.capacity)}`) : ''}${compBadge}`));
     }
     const comp = report.conversationAnalysis?.composition;
     if (comp) {
-      lines.push(row(w.composition, `${w.user} ${percentage(comp.userPct, 0)} · ${w.assistant} ${percentage(comp.assistantPct, 0)} · ${w.tool} ${percentage(comp.toolPct, 0)} · ${w.system} ${percentage(comp.systemPct, 0)}`));
+      const segBar = isCard
+        ? renderSegmentedBar([
+            { pct: comp.userPct, code: t.compUser, asciiChar: 'U' },
+            { pct: comp.assistantPct, code: t.compAssistant, asciiChar: 'R' },
+            { pct: comp.toolPct, code: t.compTool, asciiChar: 'T' },
+            { pct: comp.systemPct, code: t.compSystem, asciiChar: 'S' },
+          ], 14, { color, ascii }) + ' '
+        : '';
+      const compText = isCard
+        ? `${c(`${w.user} ${percentage(comp.userPct, 0)}`, t.compUser)} · ${c(`${w.assistant} ${percentage(comp.assistantPct, 0)}`, t.compAssistant)} · ${c(`${w.tool} ${percentage(comp.toolPct, 0)}`, t.compTool)} · ${c(`${w.system} ${percentage(comp.systemPct, 0)}`, t.compSystem)}`
+        : `${w.user} ${percentage(comp.userPct, 0)} · ${w.assistant} ${percentage(comp.assistantPct, 0)} · ${w.tool} ${percentage(comp.toolPct, 0)} · ${w.system} ${percentage(comp.systemPct, 0)}`;
+      convLines.push(row(w.composition, `${segBar}${compText}`));
     }
     const subs = report.conversationAnalysis?.subagents;
     if (subs?.count > 0) {
-      lines.push(row(w.subagents, `+${subs.count} · ↑${compact(subs.uncached)} ↓${compact(subs.output)} · ${w.withCache} ${compact(subs.total)}${subs.cost > 0 ? ` · ${money(subs.cost, true)}` : ''}`));
+      convLines.push(row(w.subagents, `+${subs.count} · ↑${compact(subs.uncached)} ↓${compact(subs.output)} · ${w.withCache} ${compact(subs.total)}${subs.cost > 0 ? ` · ${money(subs.cost, true)}` : ''}`));
     }
     const hasTurnData = entry => !!(entry && (entry.input > 0 || entry.output > 0 || entry.requests > 0));
     const activeTurn = hasTurnData(conversation.turn) ? conversation.turn : null;
     const turn = activeTurn || (hasTurnData(conversation.lastTurn) ? conversation.lastTurn : null);
-    if (turn) lines.push(row(activeTurn ? w.turn : w.lastTurn, turnText(turn)));
-    if (conversation.partial && !ct) lines.push(dim(`  * ${w.observed}`));
+    if (turn) convLines.push(row(activeTurn ? w.turn : w.lastTurn, turnText(turn)));
+    if (conversation.partial && !ct) convLines.push(dim(`${isCard ? '' : '  '}* ${w.observed}`));
+
+    pushSection(report.isCurrent ? w.current : w.recent, ` · ${truncate(conversation.model || '--', 32)}`, convLines);
   }
 
   if (report.hasData) {
-    lines.push('', c(w.local, 39, true) + dim(` · ${report.source === 'transcript' ? w.localTranscriptNote : w.localNote}`));
-    lines.push(dim(`  ${pad('', 10)}${pad(w.tokens, 9)}${pad(w.cache, 8)}${pad(w.cost, 10)}${w.conversations}`));
+    const localLines = [];
+    const lead = isCard ? '' : '  ';
+    localLines.push(dim(`${lead}${pad('', 10)}${pad(w.tokens, 9)}${pad(w.cache, 8)}${pad(w.cost, 10)}${w.conversations}`));
     for (const [key, label] of [['today', w.today], ['week', w.week], ['fortnight', w.fortnight], ['month', w.month]]) {
       const range = report.ranges[key];
       const hit = range.cacheBase > 0 ? range.cacheRead / range.cacheBase * 100 : null;
       const tok = range.total ?? (range.input + range.output);
-      const costLabel = range.cost ? money(range.cost) : range.estCost > 0 ? c(money(range.estCost, true), 33) : '--';
-      lines.push(`  ${pad(label, 10)}${pad(c(compact(tok), 39, true), 9)}${pad(c(percentage(hit, 0), 35), 8)}${pad(costLabel, 10)}${range.conversations}`);
+      const costLabel = range.cost ? money(range.cost) : range.estCost > 0 ? c(money(range.estCost, true), t.cost) : '--';
+      localLines.push(`${lead}${pad(label, 10)}${pad(c(compact(tok), baseText, true), 9)}${pad(c(percentage(hit, 0), t.cache), 8)}${pad(costLabel, 10)}${range.conversations}`);
     }
-    const mmdd = ts => { const d = new Date(ts); return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`; };
     const peak = Math.max(0, ...report.daily);
-    const meta = peak > 0 ? dim(`  ${mmdd(report.now - 13 * DAY)}${ascii ? '-' : '–'}${mmdd(report.now)} · ${w.peak} ${compact(peak)}`) : '';
-    lines.push(`  ${pad(w.trend, 10)}${c(sparkline(report.daily, ascii, { sqrt: true }), 36)}${meta}`);
+    const span = Math.max(1, report.daily.length - 1);
+    const meta = peak > 0 ? dim(`  ${mmddKey(report.now - span * DAY, timeZone)}${ascii ? '-' : '–'}${mmddKey(report.now, timeZone)} · ${w.peak} ${compact(peak)}`) : '';
+    const dailySpark = isCard
+      ? renderHeatSparkline(report.daily, { theme: t, color, ascii, sqrt: true })
+      : c(sparkline(report.daily, ascii, { sqrt: true }), t.accent);
+    localLines.push(`${lead}${pad(w.trend, 10)}${dailySpark}${meta}`);
     if (report.hourly?.some(v => v > 0)) {
-      lines.push(`  ${pad(w.hourly, 10)}${c(sparkline(report.hourly, ascii, { sqrt: true }), 36)}${dim(`  00${ascii ? '-' : '–'}23`)}`);
+      const hourlySpark = isCard
+        ? renderHeatSparkline(report.hourly, { theme: t, color, ascii, sqrt: true })
+        : c(sparkline(report.hourly, ascii, { sqrt: true }), t.accent);
+      localLines.push(`${lead}${pad(w.hourly, 10)}${hourlySpark}${dim(`  00${ascii ? '-' : '–'}23`)}`);
     }
+    if (!isCard) out.push('');
+    pushSection(w.local, ` · ${report.source === 'transcript' ? w.localTranscriptNote : w.localNote}`, localLines);
+
+    const modelBarW = barWidths?.model ?? 10;
     if (report.mergedModels?.length) {
-      lines.push('', c(w.models, 39, true));
-      lines.push(dim(`  ${pad('', 23)}${pad(w.tokens, 8)}${pad(w.cache, 7)}${w.cost}`));
+      const modelLines = [dim(`${lead}${pad('', 23)}${pad(w.tokens, 8)}${pad(w.cache, 7)}${w.cost}`)];
       for (const m of report.mergedModels) {
-        const filled = Math.min(10, Math.max(0, Math.round(m.share / 10)));
-        const costLabel = m.cost > 0 ? c(money(m.cost, true), 33) : '--';
-        lines.push(`  ${pad(truncate(m.name, 22), 23)}${pad(c(compact(m.tokens), 39, true), 8)}${pad(c(percentage(m.cacheRate, 0), 35), 7)}${pad(costLabel, 9)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(m.share, 0)}`);
+        const costLabel = m.cost > 0 ? c(money(m.cost, true), t.cost) : '--';
+        modelLines.push(`${lead}${pad(truncate(m.name, 22), 23)}${pad(c(compact(m.tokens), baseText, true), 8)}${pad(c(percentage(m.cacheRate, 0), t.cache), 7)}${pad(costLabel, 9)}${paintBar(m.share, modelBarW, t.accent)} ${percentage(m.share, 0)}`);
         if (m.tiers.length > 1) {
-          lines.push(dim(`    ${m.tiers.slice(0, 4).map(t => `${t.tier} ${percentage(t.share, 0)}`).join(' · ')}`));
+          modelLines.push(dim(`${lead}  ${m.tiers.slice(0, 4).map(tier => `${tier.tier} ${percentage(tier.share, 0)}`).join(' · ')}`));
         }
       }
+      if (!isCard) out.push('');
+      pushSection(w.models, '', modelLines);
     } else {
       const models = Object.entries(report.ranges.week.models).sort((a, b) => b[1] - a[1]).slice(0, 4);
       const all = models.reduce((sum, [, value]) => sum + value, 0);
       if (models.length && all > 0) {
-        lines.push('', c(w.models, 39, true));
+        const modelLines = [];
         for (const [model, value] of models) {
-          const share = value / all * 100, filled = Math.round(share / 10);
-          lines.push(`  ${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(share, 0)}`);
+          const share = value / all * 100;
+          modelLines.push(`${lead}${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
         }
+        if (!isCard) out.push('');
+        pushSection(w.models, '', modelLines);
       }
     }
   }
 
   if (report.routing?.totalCalls) {
     const r = report.routing;
-    lines.push('', c(w.routing, 39, true) + dim(` · ${w.calls(r.totalCalls)}`));
+    const modelBarW = barWidths?.model ?? 10;
+    const lead = isCard ? '' : '  ';
+    const routeLines = [];
     for (const item of r.models) {
-      const share = item.calls / r.totalCalls * 100, filled = Math.round(share / 10);
-      lines.push(`  ${pad(truncate(item.model, 26), 27)}${pad(`${item.calls}${w.callUnit}`, 6)}${c('█'.repeat(filled), 36)}${dim('░'.repeat(10 - filled))} ${percentage(share, 0)}`);
+      const share = item.calls / r.totalCalls * 100;
+      routeLines.push(`${lead}${pad(truncate(item.model, 26), 27)}${pad(`${item.calls}${w.callUnit}`, 6)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
     }
     const maxRuns = 6;
     const shown = r.runs.length > maxRuns ? r.runs.slice(-maxRuns) : r.runs;
     const arrow = ascii ? ' -> ' : ' → ';
     const tokens = shown.map(step => `${step.model} ×${step.count}`);
     const prefix = r.runs.length > maxRuns ? '…' + arrow : '';
-    let cur = `  ${pad(w.path, 6)}${prefix}`;
+    let cur = `${lead}${pad(w.path, 6)}${prefix}`;
     for (const [idx, tok] of tokens.entries()) {
       const piece = (idx ? arrow : '') + tok;
       if (idx && displayWidth(cur + piece) > 64) {
-        lines.push(dim(cur));
-        cur = `        ${arrow.trimStart()}${tok}`;
+        routeLines.push(dim(cur));
+        cur = `${lead}      ${arrow.trimStart()}${tok}`;
       } else cur += piece;
     }
-    lines.push(dim(cur));
+    routeLines.push(dim(cur));
+    if (!isCard) out.push('');
+    pushSection(w.routing, ` · ${w.calls(r.totalCalls)}`, routeLines);
   }
 
   if (report.quotas?.items?.length) {
@@ -464,40 +548,87 @@ export function renderReport(report, { language = 'en', color = false, ascii = f
       const h = Math.floor((sec % 86400) / 3600);
       return h > 0 ? ` ~${d}d${h}h` : ` ~${d}d`;
     };
-    lines.push('', c(w.quota, 39, true) + dim(` · ${ago(report.quotas.savedAt)}`));
-    for (const group of groupQuotas(report.quotas.items.map(item => ({ ...item, resetInSeconds: null })), report.quotaModel, w.weekWindow).slice(0, 4)) {
+    const lead = isCard ? '' : '  ';
+    const quotaBarW = barWidths?.quota ?? 5;
+    const warnThreshold = thresholds?.quotaWarn ?? 30;
+    const quotaLines = [];
+    for (const group of groupQuotas(report.quotas.items.map(item => ({ ...item, resetInSeconds: null })), report.quotaModel, w.weekWindow, t).slice(0, 4)) {
       const fullItems = [];
       const windows = group.windows.map(quota => {
         const reset = quota.disabled ? null : countdown(quota, report.now);
-        const code = quota.disabled ? 39 : quotaCode(quota.remaining);
+        const code = quota.disabled ? baseText : quotaCode(quota.remaining, thresholds, t);
         const value = quota.disabled ? w.disabled : percentage(quota.remaining);
         const p = report.quotaPace?.[quota.bucketId];
         let badge = '';
-        if (p?.status === 'comfortable') badge = ` ${c(`[${w.paceComfortable}]`, 32)}`;
-        else if (p?.status === 'tight') badge = ` ${c(`[${w.paceTight}]`, 33)}`;
-        else if (p?.status === 'early') badge = ` ${c(`[${w.paceEarly}${formatEta(p.exhaustInSeconds)}]`, 31)}`;
+        if (p?.status === 'comfortable') badge = ` ${c(`[${w.paceComfortable}]`, t.good)}`;
+        else if (p?.status === 'tight') badge = ` ${c(`[${w.paceTight}]`, t.warn)}`;
+        else if (p?.status === 'early') badge = ` ${c(`[${w.paceEarly}${formatEta(p.exhaustInSeconds)}]`, t.danger)}`;
         if (p?.estimatedFullTokens) {
           fullItems.push(`${quota.window ? quota.window + ' ' : ''}${w.fullEst} ≈${compact(p.estimatedFullTokens)}${p.estimatedFullUsd ? ` / ${money(p.estimatedFullUsd, true)}` : ''}`);
         }
-        return `${quota.window ? quota.window + ' ' : ''}${c(value, code, true)}${!quota.disabled && quota.remaining !== null && quota.remaining < 30 ? c(' !', code, true) : ''}${reset ? dim(` ↻${reset}`) : ''}${badge}`;
+        const qBar = isCard && !quota.disabled && quota.remaining !== null ? ` ${paintBar(quota.remaining, quotaBarW, code)}` : '';
+        return `${quota.window ? quota.window + ' ' : ''}${c(value, code, true)}${!quota.disabled && quota.remaining !== null && quota.remaining < warnThreshold ? c(' !', code, true) : ''}${qBar}${reset ? dim(` ↻${reset}`) : ''}${badge}`;
       });
-      lines.push(`  ${pad(c(group.name, group.code, true), 12)}${windows.join(dim(' · '))}`);
-      if (fullItems.length) lines.push(dim(`    ${fullItems.join(' · ')}`));
+      quotaLines.push(`${lead}${pad(c(group.name, group.code, true), 12)}${windows.join(dim(' · '))}`);
+      if (fullItems.length) quotaLines.push(dim(`${lead}  ${fullItems.join(' · ')}`));
     }
+    if (!isCard) out.push('');
+    pushSection(w.quota, ` · ${ago(report.quotas.savedAt)}`, quotaLines);
   }
-  lines.push('', dim(w.footer));
-  const text = lines.join('\n');
+
+  if (!isCard) out.push('');
+  out.push(dim(w.footer));
+  const text = out.join('\n');
   return ascii ? toAscii(text) : text;
 }
 
-export async function usageText({ conversationId = null, transcriptPath = null, brainDir = null, language = null, color = false, now = Date.now(), dir = dataDir(), ascii = asciiGlyphs() } = {}) {
+export async function usageText({ conversationId = null, transcriptPath = null, brainDir = null, language = null, color = false, now = Date.now(), dir = dataDir(), ascii = asciiGlyphs(), config = null } = {}) {
+  const cfg = config || loadConfig({ dir });
+  const maxBytes = (cfg.limits?.maxTranscriptMb ?? 16) * 1024 * 1024;
   const records = loadAll(dir, { since: now - 31 * DAY });
   const key = conversationKey(conversationId);
   const current = key ? load(dir, key) : records[0] || null;
-  const routing = readTranscriptRouting(transcriptPath);
+  const routing = readTranscriptRouting(transcriptPath, { maxBytes, topModels: cfg.limits?.topModels ?? 6 });
   const resolvedBrain = brainDir || brainDirFromTranscript(transcriptPath);
-  const transcriptUsage = resolvedBrain ? readLocalTranscriptUsage(resolvedBrain, { now, currentId: conversationId }) : null;
-  const conversationAnalysis = resolvedBrain && conversationId ? inspectConversationTranscript(resolvedBrain, conversationId) : null;
-  const report = buildReport({ records, current, isCurrent: !!key, now, routing, transcriptUsage, conversationAnalysis });
-  return renderReport(report, { language: language || await savedLanguage() || 'en', color, ascii });
+  const transcriptUsage = resolvedBrain
+    ? readLocalTranscriptUsage(resolvedBrain, {
+        now,
+        currentId: conversationId,
+        maxBytes,
+        maxFiles: cfg.limits?.maxTranscriptFiles ?? 200,
+        timeZone: cfg.timezone,
+      })
+    : null;
+  const conversationAnalysis = resolvedBrain && conversationId
+    ? inspectConversationTranscript(resolvedBrain, conversationId, {
+        maxBytes,
+        maxDepth: cfg.limits?.maxSubagentDepth ?? 5,
+        maxDescendants: cfg.limits?.maxSubagentDescendants ?? 32,
+        timeZone: cfg.timezone,
+      })
+    : null;
+  const report = buildReport({
+    records,
+    current,
+    isCurrent: !!key,
+    now,
+    routing,
+    transcriptUsage,
+    conversationAnalysis,
+    timeZone: cfg.timezone,
+    reportDays: cfg.limits?.reportDays ?? 14,
+    topModels: cfg.limits?.topModels ?? 6,
+  });
+  return renderReport(report, {
+    language: language || await savedLanguage() || 'en',
+    color,
+    ascii,
+    theme: cfg.theme,
+    barStyle: cfg.barStyle,
+    reportStyle: cfg.reportStyle,
+    thresholds: cfg.thresholds,
+    barWidths: cfg.barWidths,
+    triggers: cfg.triggers,
+    timeZone: cfg.timezone,
+  });
 }

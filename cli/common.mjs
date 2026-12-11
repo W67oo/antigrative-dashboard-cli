@@ -40,9 +40,11 @@ export async function savedLanguage() {
 // `#` is typed identically with Chinese and English input methods. NFKC folds
 // the full-width ＃ and full-width letters some keyboards produce.
 export const TRIGGERS = ['#usage', '#u', '#用量', '##'];
-export function isUsageTrigger(text) {
+export function isUsageTrigger(text, triggers = TRIGGERS) {
   if (typeof text !== 'string' || text.length > 40) return false;
-  return TRIGGERS.includes(text.normalize('NFKC').trim().toLowerCase());
+  const list = Array.isArray(triggers) && triggers.length ? triggers : TRIGGERS;
+  const normalized = text.normalize('NFKC').trim().toLowerCase();
+  return list.some(item => typeof item === 'string' && item.normalize('NFKC').trim().toLowerCase() === normalized);
 }
 
 // The global hooks file is shared with the desktop App; only CLI conversations
@@ -54,9 +56,16 @@ export function fromCli(payload) {
 
 // The legacy Windows console host (conhost) often lacks glyphs for these
 // symbols and draws hollow boxes. Every replacement keeps the same cell width.
-const ASCII = { '█': '#', '░': '-', '▁': '_', '▂': '.', '▃': ':', '▄': '-', '▅': '=', '▆': '+', '▇': '*',
-  '·': '|', '●': '*', '↑': '^', '↓': 'v', '≈': '~', '↻': '~', '─': '-', '…': '.' };
-export const toAscii = text => text.replace(/[█░▁-▇·●↑↓≈↻─…]/g, char => ASCII[char]);
+const ASCII = {
+  '█': '#', '░': '-', '▁': '_', '▂': '.', '▃': ':', '▄': '-', '▅': '=', '▆': '+', '▇': '*',
+  '▏': '=', '▎': '=', '▍': '=', '▌': '=', '▋': '=', '▊': '=', '▉': '=',
+  '▰': '#', '▱': '-', '○': 'o',
+  '╭': '+', '╮': '+', '╰': '+', '╯': '+', '│': '|',
+  '▸': '>', '◈': '*', '⚡': '!', '◷': '@', '→': '>', '–': '-', '🗜': 'C',
+  '·': '|', '●': '*', '↑': '^', '↓': 'v', '≈': '~', '↻': '~', '─': '-', '…': '.',
+};
+const ASCII_RE = /[█░▁-▉▰▱○╭╮╰╯│▸◈⚡◷→–·●↑↓≈↻─…]/g;
+export const toAscii = text => text.replace(ASCII_RE, char => ASCII[char] ?? char).replace(/🗜/g, 'C');
 
 // AG_PULSE_CLI_GLYPHS=ascii|unicode forces a mode. Otherwise only a Windows
 // session with no modern-terminal marker (Windows Terminal, VS Code, ConEmu,

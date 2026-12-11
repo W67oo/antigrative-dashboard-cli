@@ -18,10 +18,10 @@ from contextlib import contextmanager
 NAME = 'antigrative-dashboard-cli'
 HOOK_NAME = 'antigrative-dashboard-usage'
 LANGUAGES = ('en', 'zh-CN', 'zh-TW')
-RUNTIME_FILES = ('cli/analytics.mjs', 'cli/common.mjs', 'cli/hook.mjs', 'cli/html-report.mjs',
-                 'cli/ledger.mjs', 'cli/metrics.mjs', 'cli/render.mjs', 'cli/report.mjs',
-                 'cli/samples.mjs', 'cli/statusline.mjs', 'cli/usage.mjs',
-                 'compat/platform.mjs', 'compat/preferences.mjs', 'compat/pricing.cjs')
+RUNTIME_FILES = ('cli/analytics.mjs', 'cli/common.mjs', 'cli/config.mjs', 'cli/hook.mjs',
+                 'cli/html-report.mjs', 'cli/ledger.mjs', 'cli/metrics.mjs', 'cli/render.mjs',
+                 'cli/report.mjs', 'cli/samples.mjs', 'cli/statusline.mjs', 'cli/theme.mjs',
+                 'cli/usage.mjs', 'compat/platform.mjs', 'compat/preferences.mjs', 'compat/pricing.cjs')
 # A .cmd path agy can pass to `cmd /c` unquoted: no spaces or CMD metacharacters.
 SAFE_CMD_PATH = re.compile(r'^[A-Za-z]:\\[^\s"%!^&|<>()]*$')
 
@@ -329,8 +329,71 @@ def clean(home, max_age_seconds=0):
     return removed
 
 
-FORK_COMMIT_URL = 'https://api.github.com/repos/W67oo/antigrative-dashboard-cli/commits/main'
-UPSTREAM_RELEASE_URL = 'https://api.github.com/repos/ATtacK030130/antigrative-dashboard/releases/latest'
+GITHUB_REPO_RE = re.compile(r'^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$')
+SIMPLE_REPO_RE = re.compile(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$')
+
+
+def _parse_github_repo(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if SIMPLE_REPO_RE.match(text):
+        return text
+    match = GITHUB_REPO_RE.match(text)
+    return match.group(1) if match else None
+
+
+def _resolve_update_sources(source_dir, home, pkg):
+    cfg = read(data_path(home) / 'config.json')
+    cfg_update = cfg.get('update') if isinstance(cfg.get('update'), dict) else {}
+
+    repo_field = pkg.get('repository')
+    pkg_repo_url = repo_field.get('url') if isinstance(repo_field, dict) else repo_field
+    pkg_fork = _parse_github_repo(pkg_repo_url)
+    pkg_upstream = _parse_github_repo(pkg.get('upstream'))
+
+    git_fork = None
+    git_branch = None
+    if (source_dir / '.git').exists():
+        try:
+            remote_res = subprocess.run(
+                ['git', '-C', str(source_dir), 'remote', 'get-url', 'origin'],
+                capture_output=True, text=True, check=True,
+            )
+            git_fork = _parse_github_repo(remote_res.stdout.strip())
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        try:
+            branch_res = subprocess.run(
+                ['git', '-C', str(source_dir), 'rev-parse', '--abbrev-ref', 'HEAD'],
+                capture_output=True, text=True, check=True,
+            )
+            b = branch_res.stdout.strip()
+            if b and b != 'HEAD':
+                git_branch = b
+        except (OSError, subprocess.CalledProcessError):
+            pass
+
+    fork_repo = (
+        _parse_github_repo(os.environ.get('AG_PULSE_CLI_FORK_REPO'))
+        or _parse_github_repo(cfg_update.get('forkRepo'))
+        or git_fork
+        or pkg_fork
+    )
+    fork_branch = (
+        (os.environ.get('AG_PULSE_CLI_FORK_BRANCH') or '').strip()
+        or (cfg_update.get('forkBranch') or '').strip()
+        or git_branch
+        or 'main'
+    )
+    upstream_repo = (
+        _parse_github_repo(os.environ.get('AG_PULSE_CLI_UPSTREAM_REPO'))
+        or _parse_github_repo(cfg_update.get('upstreamRepo'))
+        or pkg_upstream
+    )
+    return fork_repo, fork_branch, upstream_repo
 
 
 def _fetch_json(url):
@@ -362,6 +425,7 @@ def update(source_dir, home, source='fork', apply=False, force=False):
     source_dir = Path(source_dir).resolve()
     pkg = read(source_dir / 'package.json')
     local_version = pkg.get('version', 'unknown')
+    fork_repo, fork_branch, upstream_repo = _resolve_update_sources(source_dir, home, pkg)
 
     local_commit = None
     if (source_dir / '.git').exists():
@@ -375,37 +439,47 @@ def update(source_dir, home, source='fork', apply=False, force=False):
             local_commit = None
 
     fork_data = None
-    try:
-        fork_data = _fetch_json(FORK_COMMIT_URL)
-    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
-        if apply and source == 'fork':
-            raise RuntimeError(f'Failed to query fork updates from GitHub: {error}') from error
-        print(f'Warning: could not query fork updates ({error})', file=os.sys.stderr)
+    if fork_repo:
+        fork_url = f'https://api.github.com/repos/{fork_repo}/commits/{fork_branch}'
+        try:
+            fork_data = _fetch_json(fork_url)
+        except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
+            if apply and source == 'fork':
+                raise RuntimeError(f'Failed to query fork updates from GitHub: {error}') from error
+            print(f'Warning: could not query fork updates ({error})', file=os.sys.stderr)
+    elif apply and source == 'fork':
+        raise RuntimeError('Fork repository is not configured (set git origin, package.json repository, or AG_PULSE_CLI_FORK_REPO).')
 
     upstream_data = None
-    try:
-        upstream_data = _fetch_json(UPSTREAM_RELEASE_URL)
-    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
-        if apply and source == 'upstream':
-            raise RuntimeError(f'Failed to query upstream releases from GitHub: {error}') from error
-        print(f'Warning: could not query upstream releases ({error})', file=os.sys.stderr)
+    if upstream_repo:
+        upstream_url = f'https://api.github.com/repos/{upstream_repo}/releases/latest'
+        try:
+            upstream_data = _fetch_json(upstream_url)
+        except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as error:
+            if apply and source == 'upstream':
+                raise RuntimeError(f'Failed to query upstream releases from GitHub: {error}') from error
+            print(f'Warning: could not query upstream releases ({error})', file=os.sys.stderr)
+    elif apply and source == 'upstream':
+        raise RuntimeError('Upstream repository is not configured (set package.json upstream or AG_PULSE_CLI_UPSTREAM_REPO).')
 
     local_label = f'{local_version} ({local_commit})' if local_commit else f'{local_version} (no git HEAD)'
     print(f'Local: {local_label}')
 
+    fork_label = fork_repo or 'unconfigured'
     if isinstance(fork_data, dict):
         fork_sha = (fork_data.get('sha') or 'unknown')[:7]
         commit_info = fork_data.get('commit') or {}
         fork_date = (commit_info.get('committer') or {}).get('date') or 'unknown'
         raw_msg = commit_info.get('message') or ''
         fork_msg = raw_msg.splitlines()[0] if raw_msg.splitlines() else ''
-        print(f'Fork (W67oo/antigrative-dashboard-cli): {fork_sha} ({fork_date}) {fork_msg}'.rstrip())
+        print(f'Fork ({fork_label}@{fork_branch}): {fork_sha} ({fork_date}) {fork_msg}'.rstrip())
     else:
-        print('Fork (W67oo/antigrative-dashboard-cli): unavailable')
+        print(f'Fork ({fork_label}@{fork_branch}): unavailable')
 
     tag = 'unknown'
     zip_asset = None
     sha_asset = None
+    upstream_label = upstream_repo or 'unconfigured'
     if isinstance(upstream_data, dict):
         tag = upstream_data.get('tag_name') or 'unknown'
         published_at = upstream_data.get('published_at') or 'unknown'
@@ -418,9 +492,9 @@ def update(source_dir, home, source='fork', apply=False, force=False):
                 zip_asset = asset
             elif name.endswith('.sha256') and sha_asset is None:
                 sha_asset = asset
-        print(f'Upstream (ATtacK030130/antigrative-dashboard): {tag} ({published_at})')
+        print(f'Upstream ({upstream_label}): {tag} ({published_at})')
     else:
-        print('Upstream (ATtacK030130/antigrative-dashboard): unavailable')
+        print(f'Upstream ({upstream_label}): unavailable')
 
     if not apply:
         return 0
@@ -437,14 +511,14 @@ def update(source_dir, home, source='fork', apply=False, force=False):
 
     if source == 'fork':
         if not (source_dir / '.git').exists():
-            raise RuntimeError('Local source directory is not a git clone of W67oo/antigrative-dashboard-cli.')
+            raise RuntimeError(f'Local source directory is not a git clone of {fork_label}.')
         status_res = subprocess.run(
             ['git', '-C', str(source_dir), 'status', '--porcelain'],
             capture_output=True, text=True, check=True,
         )
         if status_res.stdout.strip() and not force:
             raise RuntimeError('Local repository has uncommitted changes; commit/stash or pass --force.')
-        subprocess.run(['git', '-C', str(source_dir), 'pull', '--ff-only', 'origin', 'main'], check=True)
+        subprocess.run(['git', '-C', str(source_dir), 'pull', '--ff-only', 'origin', fork_branch], check=True)
         install(source_dir, home, language=lang, hook=hook, details=details)
         print('Updated CLI adapter from fork and re-deployed to runtime.')
         return 0
