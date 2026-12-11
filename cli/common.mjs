@@ -47,6 +47,47 @@ export function isUsageTrigger(text, triggers = TRIGGERS) {
   return list.some(item => typeof item === 'string' && item.normalize('NFKC').trim().toLowerCase() === normalized);
 }
 
+const STYLE_ALIASES = {
+  theme: {
+    tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
+    catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
+    emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
+    mono: 'mono', '极简': 'mono', '黑白': 'mono',
+    default: 'default', '默认': 'default', '经典': 'default',
+    reset: '__reset__', '重置': '__reset__',
+  },
+  bar: {
+    smooth: 'smooth', '平滑': 'smooth',
+    block: 'block', '方块': 'block',
+    pill: 'pill', '胶囊': 'pill',
+    dots: 'dots', '圆点': 'dots',
+  },
+  style: {
+    card: 'card', '卡片': 'card',
+    plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
+  },
+};
+
+export function parseStyleCommand(text) {
+  if (typeof text !== 'string' || text.length > 40) return null;
+  const normalized = text.normalize('NFKC').trim();
+  let match = normalized.match(/^#(?:theme|主题)(?:\s+(\S+))?$/i);
+  let kind = 'theme';
+  if (!match) {
+    match = normalized.match(/^#(?:bar|进度条)(?:\s+(\S+))?$/i);
+    kind = 'bar';
+  }
+  if (!match) {
+    match = normalized.match(/^#(?:style|样式)(?:\s+(\S+))?$/i);
+    kind = 'style';
+  }
+  if (!match) return null;
+  const rawValue = match[1] || null;
+  if (!rawValue) return { kind, rawValue: null, resolved: null };
+  const resolved = STYLE_ALIASES[kind][rawValue.toLowerCase()] || '__invalid__';
+  return { kind, rawValue, resolved };
+}
+
 // The global hooks file is shared with the desktop App; only CLI conversations
 // (whose brain directory is under ~/.gemini/antigravity-cli) are answered.
 export function fromCli(payload) {
@@ -61,10 +102,10 @@ const ASCII = {
   '▏': '=', '▎': '=', '▍': '=', '▌': '=', '▋': '=', '▊': '=', '▉': '=',
   '▰': '#', '▱': '-', '○': 'o',
   '╭': '+', '╮': '+', '╰': '+', '╯': '+', '│': '|',
-  '▸': '>', '◈': '*', '⚡': '!', '◷': '@', '→': '>', '–': '-', '🗜': 'C',
+  '▸': '>', '◈': '*', '⚡': '!', '◷': '@', '→': '>', '–': '-', '🗜': 'C', '✓': 'v', '×': 'x',
   '·': '|', '●': '*', '↑': '^', '↓': 'v', '≈': '~', '↻': '~', '─': '-', '…': '.',
 };
-const ASCII_RE = /[█░▁-▉▰▱○╭╮╰╯│▸◈⚡◷→–·●↑↓≈↻─…]/g;
+const ASCII_RE = /[█░▁-▉▰▱○╭╮╰╯│▸◈⚡◷→–✓×·●↑↓≈↻─…]/g;
 export const toAscii = text => text.replace(ASCII_RE, char => ASCII[char] ?? char).replace(/🗜/g, 'C');
 
 // AG_PULSE_CLI_GLYPHS=ascii|unicode forces a mode. Otherwise only a Windows

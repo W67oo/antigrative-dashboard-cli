@@ -22,6 +22,7 @@ import {
   isValidTimezone,
   isValidColorSpec,
 } from '../config.mjs';
+import { parseStyleCommand } from '../common.mjs';
 import { dayKey, mmddKey, hourOf } from '../ledger.mjs';
 import { render, displayWidth } from '../render.mjs';
 import { normalize } from '../metrics.mjs';
@@ -282,6 +283,74 @@ print('|'.join(m._resolve_update_sources(m.Path(${JSON.stringify(dir)}), m.Path(
     const res = spawnSync('python3', ['-c', py], { encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.stdout.trim(), 'example-owner/example-fork|main|example-upstream/antigrative-dashboard');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseStyleCommand parses EN/ZH style triggers and leaves multi-word prompts untouched', () => {
+  assert.deepEqual(parseStyleCommand('#theme'), { kind: 'theme', rawValue: null, resolved: null });
+  assert.deepEqual(parseStyleCommand('＃主题 翡翠'), { kind: 'theme', rawValue: '翡翠', resolved: 'emerald' });
+  assert.deepEqual(parseStyleCommand('#theme catppuccin'), { kind: 'theme', rawValue: 'catppuccin', resolved: 'catppuccin' });
+  assert.deepEqual(parseStyleCommand('#theme reset'), { kind: 'theme', rawValue: 'reset', resolved: '__reset__' });
+  assert.deepEqual(parseStyleCommand('#bar 胶囊'), { kind: 'bar', rawValue: '胶囊', resolved: 'pill' });
+  assert.deepEqual(parseStyleCommand('#style 简洁'), { kind: 'style', rawValue: '简洁', resolved: 'plain' });
+  assert.deepEqual(parseStyleCommand('#theme nonexistent'), { kind: 'theme', rawValue: 'nonexistent', resolved: '__invalid__' });
+  assert.equal(parseStyleCommand('#theme is a CSS variable'), null);
+  assert.equal(parseStyleCommand('hello world'), null);
+});
+
+test('hook.mjs switches theme, barStyle, and reportStyle instantaneously inside agy', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-style-hook-'));
+  try {
+    const env = { ...process.env, TERM: 'xterm-256color', AG_PULSE_CLI_DATA: dir };
+    delete env.NO_COLOR;
+    delete env.AG_PULSE_CLI_THEME;
+    delete env.AG_PULSE_CLI_BAR_STYLE;
+    delete env.AG_PULSE_CLI_REPORT_STYLE;
+
+    const runHook = (lastUserInput, extraEnv = {}) => spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ conversationId: 'conv-style', lastUserInput }),
+      encoding: 'utf8',
+      env: { ...env, ...extraEnv },
+    });
+
+    // 1. Bare #theme lists themes
+    const listOut = JSON.parse(runHook('#theme').stdout);
+    const listMsg = listOut.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.match(strip(listMsg), /tokyo/);
+    assert.match(strip(listMsg), /catppuccin/);
+    assert.match(strip(listMsg), /emerald/);
+
+    // 2. Switch to catppuccin
+    const catOut = JSON.parse(runHook('#theme catppuccin').stdout);
+    const catMsg = catOut.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.match(catMsg, /\x1b\[1;38;2;166;227;161m/);
+    assert.equal(loadConfig({ dir, env }).theme, 'catppuccin');
+
+    // 3. Switch via Chinese alias + #bar + #style
+    runHook('#主题 翡翠');
+    runHook('#bar pill');
+    runHook('#style plain');
+    const updated = loadConfig({ dir, env });
+    assert.equal(updated.theme, 'emerald');
+    assert.equal(updated.barStyle, 'pill');
+    assert.equal(updated.reportStyle, 'plain');
+
+    // 4. ASCII mode emits zero risky Unicode chars
+    const asciiOut = JSON.parse(runHook('#theme', { AG_PULSE_CLI_GLYPHS: 'ascii' }).stdout);
+    const asciiMsg = strip(asciiOut.injectSteps?.[0]?.errorMessage?.userMessage || '');
+    assert.doesNotMatch(asciiMsg, /[╭╮╰╯│─█░▁-▉▰▱○▸◈⚡◷→–✓×]/);
+
+    // 5. Multi-word prompt passes through untouched
+    assert.equal(runHook('#theme is a CSS variable').stdout.trim(), '{}');
+
+    // 6. Reset restores defaults
+    runHook('#theme reset');
+    const resetCfg = loadConfig({ dir, env });
+    assert.equal(resetCfg.theme, 'tokyo');
+    assert.equal(resetCfg.barStyle, 'smooth');
+    assert.equal(resetCfg.reportStyle, 'card');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
