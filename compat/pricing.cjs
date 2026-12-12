@@ -172,7 +172,7 @@ module.exports = function createPricing() {
     if (/^gpt 5\.4\b/.test(k)) return { base: [2.5, 0.25, 2.5, 15], longAt: 272000, long: [5, 0.5, 5, 22.5] };
     if (/^gpt 5 mini\b/.test(k)) return { base: [0.25, 0.025, 0.25, 2] };
     if (/^gpt 5\b/.test(k)) return { base: [1.25, 0.125, 1.25, 10] };
-    if (/^gpt-oss 120b\b/.test(k)) return { base: [0.15, 0.075, 0.15, 0.6] };
+    if (/^gpt[\s-]oss 120b\b/.test(k)) return { base: [0.15, 0.075, 0.15, 0.6] };
     if (/^gpt 4\.1\b/.test(k)) return { base: [2, 0.5, 2, 8] };
     if (/^gpt 4o\b/.test(k)) return { base: [2.5, 1.25, 2.5, 10] };
     if (/^o3 pro\b/.test(k)) return { base: [20, 5, 20, 80] };
@@ -194,12 +194,13 @@ module.exports = function createPricing() {
     const { key } = parseModelTier(row.model, aliases);
     const p = modelPrice(key, date);
     if (!p) return null;
+    const requests = Number(row.requests);
     return tokenCost({
       uncached: row.uncached || 0,
       cacheRead: row.cacheRead ?? row.cache_read ?? 0,
       cacheWrite: row.cacheWrite ?? row.cache_write ?? 0,
       output: row.output || 0,
-      requests: 1,
+      requests: Number.isFinite(requests) && requests > 0 ? requests : 1,
     }, p);
   }
 

@@ -16,19 +16,30 @@ import {
   toAscii,
 } from './common.mjs';
 import { loadConfig, saveConfig, resetConfig, resolveHookColor, detectViewportWidth } from './config.mjs';
-import { THEMES, getTheme, renderBarStrings, renderRailCard, truncateAnsi, wrapAnsiLine } from './theme.mjs';
+import {
+  THEME_NAMES,
+  BAR_STYLES,
+  REPORT_STYLES,
+  THEMES,
+  getTheme,
+  renderBarStrings,
+  renderRailCard,
+  truncateAnsi,
+  wrapAnsiLine,
+} from './theme.mjs';
 
-const THEME_ORDER = ['tokyo', 'catppuccin', 'emerald', 'mono', 'default'];
-const BAR_ORDER = ['smooth', 'block', 'pill', 'dots'];
-const STYLE_ORDER = ['card', 'plain'];
-
-const applyHookBaseColor = (text, code) => text
-  .replace(/\x1b\[1;39m/g, `\x1b[1;${code}m`)
-  .replace(/\x1b\[39m/g, `\x1b[${code}m`)
-  .replace(/\x1b\[0m/g, `\x1b[0;${code}m`)
-  .split('\n')
-  .map(line => `\x1b[${code}m${line}\x1b[0m`)
-  .join('\n');
+const applyHookBaseColor = (text, code) => {
+  const cleanCode = String(code || '37').replace(/^0;/, '') || '37';
+  return text
+    .split('\n')
+    .map(line => {
+      const recolored = line
+        .replace(/\x1b\[((?:[0-9]+;)*)39m/g, (_, prefix) => `\x1b[${prefix}${cleanCode}m`)
+        .replace(/\x1b\[0m(?!$)/g, `\x1b[0;${cleanCode}m`);
+      return `\x1b[${cleanCode}m${recolored}${recolored.endsWith('\x1b[0m') ? '' : '\x1b[0m'}`;
+    })
+    .join('\n');
+};
 
 const MENU_LABELS = {
   en: {
@@ -36,7 +47,7 @@ const MENU_LABELS = {
     switchedTheme: v => `✓ Switched theme to ${v}`,
     switchedBar: v => `✓ Switched bar style to ${v}`,
     switchedStyle: v => `✓ Switched report style to ${v}`,
-    resetDone: '✓ Defaults restored (tokyo / smooth / card)',
+    resetDone: '✓ All CLI settings reset to defaults (tokyo / smooth / card)',
     invalid: (v, opts) => `× Unknown "${v}". Try: ${opts}`,
     liveTip: 'Status line updates automatically on next refresh.',
     current: 'Active',
@@ -56,7 +67,7 @@ const MENU_LABELS = {
     switchedTheme: v => `✓ 已切换主题为 ${v}`,
     switchedBar: v => `✓ 已切换进度条为 ${v}`,
     switchedStyle: v => `✓ 已切换排版为 ${v}`,
-    resetDone: '✓ 已恢复默认 (tokyo / smooth / card)',
+    resetDone: '✓ 已恢复全部默认 CLI 配置 (tokyo / smooth / card)',
     invalid: (v, opts) => `× 未知选项 "${v}"，可选: ${opts}`,
     liveTip: '无需重启 agy，状态栏下次刷新即刻生效。',
     current: '当前',
@@ -76,7 +87,7 @@ const MENU_LABELS = {
     switchedTheme: v => `✓ 已切換主題為 ${v}`,
     switchedBar: v => `✓ 已切換進度條為 ${v}`,
     switchedStyle: v => `✓ 已切換排版為 ${v}`,
-    resetDone: '✓ 已恢復預設 (tokyo / smooth / card)',
+    resetDone: '✓ 已恢復全部預設 CLI 設定 (tokyo / smooth / card)',
     invalid: (v, opts) => `× 未知選項 "${v}"，可選: ${opts}`,
     liveTip: '無需重啟 agy，狀態列下次刷新即刻生效。',
     current: '目前',
@@ -116,9 +127,9 @@ function renderMenuReply(cmd, active, { language = 'en', color = false, ascii = 
     body.push(paint(l.resetDone, t.good, true));
     body.push(muted(l.liveTip));
   } else if (cmd.resolved === '__invalid__') {
-    const valid = cmd.kind === 'bar' ? [...BAR_ORDER, '1-4', 'n'].join(', ')
-      : cmd.kind === 'style' ? [...STYLE_ORDER, '1-2', 'n'].join(', ')
-      : [...THEME_ORDER, '1-5', 't/b/s', 'r'].join(', ');
+    const valid = cmd.kind === 'bar' ? [...BAR_STYLES, '1-4', 'n'].join(', ')
+      : cmd.kind === 'style' ? [...REPORT_STYLES, '1-2', 'n'].join(', ')
+      : [...THEME_NAMES, '1-5', 't/b/s', 'r'].join(', ');
     body.push(paint(l.invalid(cmd.rawValue, valid), t.danger, true));
   } else if (cmd.resolved) {
     const msg = cmd.kind === 'theme' ? l.switchedTheme(active.theme)
@@ -131,7 +142,7 @@ function renderMenuReply(cmd, active, { language = 'en', color = false, ascii = 
   body.push(`${muted(l.current + ': ')}${paint(active.theme, t.primary, true)} · ${paint(active.barStyle, t.accent)} · ${paint(active.reportStyle, t.cache)}`);
   body.push('');
   body.push(paint(l.themes, baseText, true));
-  THEME_ORDER.forEach((name, idx) => {
+  THEME_NAMES.forEach((name, idx) => {
     const pal = THEMES[name];
     const isActive = name === active.theme;
     const mark = isActive ? paint(ascii ? '*' : '●', pal.good, true) : muted(ascii ? 'o' : '○');
@@ -141,8 +152,8 @@ function renderMenuReply(cmd, active, { language = 'en', color = false, ascii = 
     body.push(`  ${mark} ${muted(`[${idx + 1}]`)} ${paint(padName, pal.primary, isActive)} ${bar}`);
   });
 
-  const barChoices = BAR_ORDER.map((s, i) => s === active.barStyle ? paint(`[${i + 1}:${s}]`, t.accent, true) : muted(`${i + 1}:${s}`)).join(' · ');
-  const styleChoices = STYLE_ORDER.map((s, i) => s === active.reportStyle ? paint(`[${i + 1}:${s}]`, t.cache, true) : muted(`${i + 1}:${s}`)).join(' · ');
+  const barChoices = BAR_STYLES.map((s, i) => s === active.barStyle ? paint(`[${i + 1}:${s}]`, t.accent, true) : muted(`${i + 1}:${s}`)).join(' · ');
+  const styleChoices = REPORT_STYLES.map((s, i) => s === active.reportStyle ? paint(`[${i + 1}:${s}]`, t.cache, true) : muted(`${i + 1}:${s}`)).join(' · ');
   body.push('');
   if (narrow) {
     body.push(muted(l.bars + ':'));
@@ -180,13 +191,14 @@ function renderHelpReply(active, { language = 'en', color = false, ascii = false
   const cardWidth = Math.max(24, Math.min(72, Math.floor(width)));
   const innerW = active.reportStyle === 'card' ? cardWidth - 2 : cardWidth;
   const narrow = innerW < 52;
+  const usageCmds = (active.triggers || ['##', '#u', '#usage']).slice(0, 3).join(' / ');
 
   const row = (cmdText, desc) => narrow
     ? [paint(cmdText, t.accent, true), `  ${desc}`]
-    : [`  ${paint(cmdText.padEnd(18, ' '), t.accent, true)}${desc}`];
+    : [`  ${paint(cmdText.padEnd(20, ' '), t.accent, true)}${desc}`];
 
   const body = [
-    ...row('## / #u / #usage', l.helpUsage),
+    ...row(usageCmds, l.helpUsage),
     ...row('#m / #menu', l.helpMenu),
     ...row('#h / #help', l.helpCmd),
     '',
@@ -215,7 +227,9 @@ let payload = null;
 try { payload = await readStdin(8 * 1024 * 1024); } catch (error) { debug(error?.code || 'input'); }
 const config = loadConfig();
 
-if (!payload || typeof payload !== 'object' || !fromCli(payload)) {
+const isMidTurnContinuation = payload && typeof payload === 'object' && typeof payload.invocationNum === 'number' && payload.invocationNum > 0;
+
+if (!payload || typeof payload !== 'object' || Array.isArray(payload) || isMidTurnContinuation || !fromCli(payload)) {
   respond({});
 } else {
   // Reserve 4 cols for agy's errorMessage indentation/padding so lines never wrap outside the rail.
@@ -268,18 +282,19 @@ if (!payload || typeof payload !== 'object' || !fromCli(payload)) {
         let active = config;
         if (menuCmd.resolved && menuCmd.resolved !== '__invalid__') {
           if (menuCmd.resolved === '__reset__') {
-            active = resetConfig();
+            resetConfig();
           } else if (menuCmd.resolved === '__next__') {
-            if (menuCmd.kind === 'theme') active = saveConfig({ theme: nextInCycle(THEME_ORDER, config.theme) });
-            else if (menuCmd.kind === 'bar') active = saveConfig({ barStyle: nextInCycle(BAR_ORDER, config.barStyle) });
-            else if (menuCmd.kind === 'style') active = saveConfig({ reportStyle: nextInCycle(STYLE_ORDER, config.reportStyle) });
+            if (menuCmd.kind === 'theme') saveConfig({ theme: nextInCycle(THEME_NAMES, config.theme) });
+            else if (menuCmd.kind === 'bar') saveConfig({ barStyle: nextInCycle(BAR_STYLES, config.barStyle) });
+            else if (menuCmd.kind === 'style') saveConfig({ reportStyle: nextInCycle(REPORT_STYLES, config.reportStyle) });
           } else if (menuCmd.kind === 'theme') {
-            active = saveConfig({ theme: menuCmd.resolved });
+            saveConfig({ theme: menuCmd.resolved });
           } else if (menuCmd.kind === 'bar') {
-            active = saveConfig({ barStyle: menuCmd.resolved });
+            saveConfig({ barStyle: menuCmd.resolved });
           } else if (menuCmd.kind === 'style') {
-            active = saveConfig({ reportStyle: menuCmd.resolved });
+            saveConfig({ reportStyle: menuCmd.resolved });
           }
+          active = loadConfig();
         }
         const color = colorEnabled();
         const ascii = asciiGlyphs();

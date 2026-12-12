@@ -2,7 +2,7 @@
 import { compact, percentage, money, duration, countdown } from './metrics.mjs';
 import { groupQuotas } from './render.mjs';
 import { getTheme } from './theme.mjs';
-import { mmddKey } from './ledger.mjs';
+import { mmddKey, dayKey, shiftDayKey } from './ledger.mjs';
 
 const DAY = 86400000;
 
@@ -16,7 +16,7 @@ const i18n = {
     overview: 'Overview',
     today: 'Today',
     week: '7 days',
-    fortnight: '14 days',
+    fortnight: d => `${d} days`,
     month: '30 days',
     tokens: 'Tokens',
     cacheHit: 'Cache Hit',
@@ -45,7 +45,7 @@ const i18n = {
     routing: 'Model Routing',
     calls: n => `${n} calls`,
     trajectory: 'Trajectory',
-    dailyActivity: '14-Day Daily Activity',
+    dailyActivity: d => `${d}-Day Daily Activity`,
     peak: 'Peak',
     hourlyActivity: '24-Hour Activity Distribution (7d)',
     peakHour: 'Peak hour',
@@ -77,7 +77,7 @@ const i18n = {
     overview: '用量概览',
     today: '今天',
     week: '近 7 天',
-    fortnight: '近 14 天',
+    fortnight: d => `近 ${d} 天`,
     month: '近 30 天',
     tokens: 'Token',
     cacheHit: '缓存命中',
@@ -106,7 +106,7 @@ const i18n = {
     routing: '模型路由',
     calls: n => `共 ${n} 次调用`,
     trajectory: '调用轨迹',
-    dailyActivity: '近 14 天每日活跃度',
+    dailyActivity: d => `近 ${d} 天每日活跃度`,
     peak: '峰值',
     hourlyActivity: '24 小时时段分布（近 7 天）',
     peakHour: '高峰时段',
@@ -138,7 +138,7 @@ const i18n = {
     overview: '用量概覽',
     today: '今天',
     week: '近 7 天',
-    fortnight: '近 14 天',
+    fortnight: d => `近 ${d} 天`,
     month: '近 30 天',
     tokens: 'Token',
     cacheHit: '快取命中',
@@ -167,7 +167,7 @@ const i18n = {
     routing: '模型路由',
     calls: n => `共 ${n} 次呼叫`,
     trajectory: '呼叫軌跡',
-    dailyActivity: '近 14 天每日活躍度',
+    dailyActivity: d => `近 ${d} 天每日活躍度`,
     peak: '峰值',
     hourlyActivity: '24 小時時段分佈（近 7 天）',
     peakHour: '高峰時段',
@@ -208,6 +208,7 @@ const clampPct = value =>
   Math.max(0, Math.min(100, Number(num(value, 0).toFixed(2))));
 
 function formatDateTime(ts, timeZone = 'auto') {
+  if (ts == null) return '--';
   const d = new Date(ts);
   if (!Number.isFinite(d.getTime())) return '--';
   if (!timeZone || timeZone === 'auto') {
@@ -238,12 +239,13 @@ function formatMmDd(ts, timeZone = 'auto') {
   return mmddKey(ts, timeZone);
 }
 
-function renderKpis(report, t) {
+function renderKpis(report, t, daysCount) {
   if (!report.ranges || typeof report.ranges !== 'object') return '';
+  const fortnightLabel = typeof t.fortnight === 'function' ? t.fortnight(daysCount) : t.fortnight;
   const items = [
     ['today', t.today],
     ['week', t.week],
-    ['fortnight', t.fortnight],
+    ['fortnight', fortnightLabel],
     ['month', t.month],
   ];
   const cards = items.map(([key, label]) => {
@@ -252,9 +254,9 @@ function renderKpis(report, t) {
     const cacheBase = num(range.cacheBase, 0);
     const cacheRead = num(range.cacheRead, 0);
     const hit = cacheBase > 0 ? cacheRead / cacheBase * 100 : null;
-    const cost = num(range.cost, 0);
-    const estCost = num(range.estCost, 0);
-    const costLabel = cost > 0 ? money(cost) : estCost > 0 ? money(estCost, true) : '--';
+    const totalCost = num(range.cost, 0) + num(range.estCost, 0);
+    const isEst = num(range.estCost, 0) > 0;
+    const costLabel = totalCost > 0 ? money(totalCost, isEst) : '--';
     const convs = num(range.conversations, 0);
     return `
       <article class="kpi-card">
@@ -277,7 +279,7 @@ function renderKpis(report, t) {
     </section>`;
 }
 
-function renderConversation(report, t) {
+function renderConversation(report, t, thresholds) {
   const conv = report.conversation;
   const ct = report.currentTranscript && report.currentTranscript.requests > 0
     ? report.currentTranscript
@@ -324,7 +326,9 @@ function renderConversation(report, t) {
   let contextBlock = '';
   if (ctxPct !== null || compactions !== null) {
     const pctNum = ctxPct !== null ? clampPct(ctxPct) : 0;
-    const barCls = pctNum >= 90 ? 'fill-danger' : pctNum >= 60 ? 'fill-warn' : 'fill-accent';
+    const dangerAt = thresholds?.contextDanger ?? 90;
+    const warnAt = thresholds?.contextWarn ?? 60;
+    const barCls = pctNum >= dangerAt ? 'fill-danger' : pctNum >= warnAt ? 'fill-warn' : 'fill-accent';
     contextBlock = `
       <div class="sub-block">
         <div class="sub-row">
@@ -442,16 +446,20 @@ function renderConversation(report, t) {
     </section>`;
 }
 
-function renderDailyChart(report, t, now, timeZone = 'auto') {
+function renderDailyChart(report, t, now, timeZone = 'auto', daysCount = 14) {
   if (!Array.isArray(report.daily) || !report.daily.length) return '';
   const values = report.daily.map(v => num(v, 0));
   const max = Math.max(0, ...values);
   const len = values.length;
-  const fromLabel = formatMmDd(now - (len - 1) * DAY, timeZone);
-  const toLabel = formatMmDd(now, timeZone);
+  const toDay = dayKey(now, timeZone);
+  const fmtMmDd = iso => String(iso || '').slice(5).replace('-', '/');
+  const fromLabel = fmtMmDd(shiftDayKey(toDay, -(len - 1)));
+  const toLabel = fmtMmDd(toDay);
+  const chartTitle = typeof t.dailyActivity === 'function' ? t.dailyActivity(daysCount) : t.dailyActivity;
+  const minW = Math.max(480, len * 28);
 
   const bars = values.map((val, idx) => {
-    const label = formatMmDd(now - (len - 1 - idx) * DAY, timeZone);
+    const label = fmtMmDd(shiftDayKey(toDay, -(len - 1 - idx)));
     const heightPct = max > 0 ? (val > 0 ? Math.max(4, Math.round(val / max * 100)) : 0) : 0;
     const tip = `${label}: ${compact(val)}`;
     return `
@@ -467,11 +475,11 @@ function renderDailyChart(report, t, now, timeZone = 'auto') {
   return `
     <section class="section">
       <div class="section-head">
-        <h2>${esc(t.dailyActivity)}</h2>
+        <h2>${esc(chartTitle)}</h2>
         <span class="muted">${esc(fromLabel)}–${esc(toLabel)} · ${esc(t.peak)} ${esc(compact(max))}</span>
       </div>
       <div class="card chart-card">
-        <div class="vbar-chart daily-chart">${bars}</div>
+        <div class="vbar-chart daily-chart" style="min-width:${minW}px">${bars}</div>
       </div>
     </section>`;
 }
@@ -570,13 +578,15 @@ function renderModelsTable(report, t) {
                 return `
                   <tr>
                     <td class="model-name">${esc(r.name)}</td>
-                    <td class="tiers-cell">${tierHtml}</td>
+                    <td><div class="tiers-cell">${tierHtml}</div></td>
                     <td class="num">${esc(compact(r.tokens))}</td>
                     <td class="num">${esc(percentage(r.cacheRate, 1))}</td>
                     <td class="num cost">${esc(r.cost > 0 ? money(r.cost, true) : '--')}</td>
-                    <td class="share-cell">
-                      <div class="mini-bar"><div class="mini-fill" style="width:${r.share}%"></div></div>
-                      <span class="num">${esc(percentage(r.share, 1))}</span>
+                    <td>
+                      <div class="share-cell">
+                        <div class="mini-bar"><div class="mini-fill" style="width:${r.share}%"></div></div>
+                        <span class="num">${esc(percentage(r.share, 1))}</span>
+                      </div>
                     </td>
                   </tr>`;
               }).join('')}
@@ -587,18 +597,20 @@ function renderModelsTable(report, t) {
     </section>`;
 }
 
-function renderQuotas(report, t, now) {
+function renderQuotas(report, t, now, timeZone = 'auto', thresholds = null) {
   const items = report.quotas?.items;
   if (!Array.isArray(items) || !items.length) return '';
   const groups = groupQuotas(items.map(item => ({ ...item, resetInSeconds: null })), report.quotaModel, t.weekWindow);
   if (!groups.length) return '';
   const paceMap = report.quotaPace && typeof report.quotaPace === 'object' ? report.quotaPace : {};
+  const goodAt = thresholds?.quotaGood ?? 70;
+  const warnAt = thresholds?.quotaWarn ?? 30;
 
   const cards = groups.map(group => {
     const windowsHtml = group.windows.map(quota => {
       const rem = quota.disabled ? null : quota.remaining;
       const pct = rem !== null && rem !== undefined ? clampPct(rem) : 0;
-      const fillCls = quota.disabled ? 'fill-muted' : pct >= 70 ? 'fill-ok' : pct >= 30 ? 'fill-warn' : 'fill-danger';
+      const fillCls = quota.disabled ? 'fill-muted' : pct >= goodAt ? 'fill-ok' : pct >= warnAt ? 'fill-warn' : 'fill-danger';
       const reset = quota.disabled ? null : countdown(quota, now);
       const pace = paceMap[quota.bucketId || quota.id] || null;
 
@@ -610,6 +622,8 @@ function renderQuotas(report, t, now) {
       } else if (pace?.status === 'early') {
         const exhaust = pace.exhaustInSeconds != null ? ` · ${t.exhaustIn} ${duration(pace.exhaustInSeconds * 1000)}` : '';
         paceBadge = `<span class="pill pill-danger">${esc(t.paceEarly + exhaust)}</span>`;
+      } else if (pace?.status === 'exhausted') {
+        paceBadge = `<span class="pill pill-danger">${esc(t.paceEarly)}</span>`;
       }
 
       const capParts = [];
@@ -645,19 +659,36 @@ function renderQuotas(report, t, now) {
     <section class="section">
       <div class="section-head">
         <h2>${esc(t.quotas)}</h2>
-        ${report.quotas?.savedAt ? `<span class="muted">${esc(formatDateTime(report.quotas.savedAt))}</span>` : ''}
+        ${report.quotas?.savedAt ? `<span class="muted">${esc(formatDateTime(report.quotas.savedAt, timeZone))}</span>` : ''}
       </div>
       <div class="quota-grid">${cards}</div>
     </section>`;
 }
 
-export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', timeZone = 'auto' } = {}) {
+const safeCssColor = (val, fallback) => typeof val === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(val.trim()) ? val.trim() : fallback;
+
+export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', timeZone = report?.timeZone || 'auto', thresholds = null } = {}) {
   const lang = ['en', 'zh-CN', 'zh-TW'].includes(language) ? language : 'zh-CN';
   const t = i18n[lang];
   const themeObj = typeof theme === 'string' ? getTheme(theme) : (theme || getTheme('tokyo'));
-  const hv = themeObj.htmlVars || getTheme('tokyo').htmlVars;
+  const defHv = getTheme('tokyo').htmlVars;
+  const rawHv = themeObj.htmlVars || defHv;
+  const hv = {
+    bg: safeCssColor(rawHv.bg, defHv.bg),
+    surface: safeCssColor(rawHv.surface, defHv.surface),
+    card: safeCssColor(rawHv.card, defHv.card),
+    border: safeCssColor(rawHv.border, defHv.border),
+    fg: safeCssColor(rawHv.fg, defHv.fg),
+    muted: safeCssColor(rawHv.muted, defHv.muted),
+    accent: safeCssColor(rawHv.accent, defHv.accent),
+    green: safeCssColor(rawHv.green, defHv.green),
+    amber: safeCssColor(rawHv.amber, defHv.amber),
+    red: safeCssColor(rawHv.red, defHv.red),
+    purple: safeCssColor(rawHv.purple, defHv.purple),
+  };
   const r = report && typeof report === 'object' ? report : {};
   const now = Number.isFinite(r.now) ? r.now : Date.now();
+  const daysCount = r.reportDays || (Array.isArray(r.daily) && r.daily.length) || 14;
   const sourceLabel = r.source === 'transcript'
     ? t.sourceTranscript
     : r.source === 'ledger'
@@ -667,12 +698,12 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
   const bodySections = r.hasData === false
     ? `<div class="card empty-card">${esc(t.noData)}</div>`
     : [
-        renderKpis(r, t),
-        renderConversation(r, t),
-        renderDailyChart(r, t, now, timeZone),
+        renderKpis(r, t, daysCount),
+        renderConversation(r, t, thresholds),
+        renderDailyChart(r, t, now, timeZone, daysCount),
         renderHourlyChart(r, t),
         renderModelsTable(r, t),
-        renderQuotas(r, t, now),
+        renderQuotas(r, t, now, timeZone, thresholds),
       ].filter(Boolean).join('\n') || `<div class="card empty-card">${esc(t.noData)}</div>`;
 
   return `<!doctype html>
@@ -684,11 +715,11 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
 <style>
   :root {
     --bg: ${hv.bg};
-    --surface: #1c1d24;
+    --surface: ${hv.surface};
     --card: ${hv.card};
-    --card-border: #383c4c;
-    --fg: #e1e3e7;
-    --muted: #a3aab5;
+    --card-border: ${hv.border};
+    --fg: ${hv.fg};
+    --muted: ${hv.muted};
     --accent: ${hv.accent};
     --ok: ${hv.green};
     --warn: ${hv.amber};
@@ -725,11 +756,11 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
     border-radius: 999px;
     font-size: 0.78rem;
     font-weight: 600;
-    background: rgba(133, 168, 255, 0.14);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
     color: var(--accent);
-    border: 1px solid rgba(133, 168, 255, 0.3);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   }
-  .badge-model { background: rgba(139, 177, 155, 0.14); color: var(--ok); border-color: rgba(139, 177, 155, 0.3); }
+  .badge-model { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
   .section { margin-bottom: 22px; }
   .section-head {
     display: flex;
@@ -786,10 +817,10 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
     font-size: 0.75rem;
     font-weight: 600;
   }
-  .pill-ok { background: rgba(139, 177, 155, 0.16); color: var(--ok); }
-  .pill-warn { background: rgba(215, 176, 121, 0.16); color: var(--warn); }
-  .pill-danger { background: rgba(233, 155, 155, 0.16); color: var(--danger); }
-  .pill-accent { background: rgba(133, 168, 255, 0.16); color: var(--accent); }
+  .pill-ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .pill-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+  .pill-danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+  .pill-accent { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
   .pill-muted { background: var(--track); color: var(--muted); }
   .progress-track {
     width: 100%;
@@ -815,9 +846,9 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
   }
   .stacked-seg { height: 100%; }
   .seg-user { background: var(--accent); }
-  .seg-assistant { background: var(--ok); }
+  .seg-assistant { background: var(--purple); }
   .seg-tool { background: var(--warn); }
-  .seg-system { background: var(--purple); }
+  .seg-system { background: var(--ok); }
   .legend-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 0.8rem; color: var(--muted); }
   .legend-item { display: inline-flex; align-items: center; gap: 5px; }
   .legend-item strong { color: var(--fg); }
@@ -865,8 +896,8 @@ export function renderHtmlReport(report, { language = 'zh-CN', theme = 'tokyo', 
     overflow: hidden;
   }
   .hourly-chart .vbar-track { height: 90px; }
-  .vbar-fill { width: 100%; background: linear-gradient(180deg, var(--accent), #5e81db); border-radius: 4px 4px 0 0; }
-  .hourly-fill { background: linear-gradient(180deg, var(--ok), #5b8770); }
+  .vbar-fill { width: 100%; background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 60%, var(--bg))); border-radius: 4px 4px 0 0; }
+  .hourly-fill { background: linear-gradient(180deg, var(--ok), color-mix(in srgb, var(--ok) 60%, var(--bg))); }
   .vbar-fill.is-zero { height: 0 !important; }
   .vbar-lbl { font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
   .table-wrap { overflow-x: auto; }

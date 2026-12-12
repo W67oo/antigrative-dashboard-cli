@@ -2,8 +2,8 @@
 import { normalize, conversationKey } from './metrics.mjs';
 import { render } from './render.mjs';
 import { dataDir, load, save, update, stats } from './ledger.mjs';
-import { readStdin, debug, savedPreferences, colorEnabled, isUsageTrigger, asciiGlyphs } from './common.mjs';
-import { loadConfig, saveViewportWidth } from './config.mjs';
+import { readStdin, debug, savedPreferences, colorEnabled, isUsageTrigger, asciiGlyphs, TRIGGERS } from './common.mjs';
+import { loadConfig, saveViewportWidth, hasExplicitHidden } from './config.mjs';
 import { THEME_NAMES, BAR_STYLES } from './theme.mjs';
 import { previewPayload, previewArgonPayload, previewStats } from './samples.mjs';
 
@@ -16,7 +16,7 @@ Reads the official statusLine JSON from stdin. No network or transcript access.
   --width 1..500             Override terminal columns
   --theme <name>             ${THEME_NAMES.join('|')}
   --bar-style <style>        ${BAR_STYLES.join('|')}
-  --details                  Include capacity and current request token counts
+  --details | --no-details   Include or hide capacity and current request token counts
   --no-color                 Disable ANSI (also honors NO_COLOR and TERM=dumb)
   --ascii | --unicode        Force ASCII-only symbols (hollow boxes in the legacy Windows
                              console) or Unicode; default is auto, env AG_PULSE_CLI_GLYPHS
@@ -25,15 +25,24 @@ Reads the official statusLine JSON from stdin. No network or transcript access.
   --json                     Print only normalized, whitelisted metrics
   --doctor                   Check Node, platform, paths and storage, then exit
   --help                     Show this help
-In agy, type #usage (or #u, #用量, ##) for usage details without a model call.
+In agy, type #usage (##), #m, or #h without calling the model.
 `;
 
 function options(args) {
   const result = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (['--preview', '--preview-argon', '--details', '--json', '--help', '--no-color', '--no-ledger', '--no-hint', '--doctor', '--ascii', '--unicode'].includes(arg)) result[arg.slice(2)] = true;
-    else if (arg === '--language') {
+    if (['--preview', '--preview-argon', '--json', '--help', '--no-color', '--no-ledger', '--no-hint', '--doctor'].includes(arg)) {
+      result[arg.slice(2)] = true;
+    } else if (arg === '--details') {
+      result.details = true;
+    } else if (arg === '--no-details') {
+      result.details = false;
+    } else if (arg === '--ascii') {
+      result.glyphs = 'ascii';
+    } else if (arg === '--unicode') {
+      result.glyphs = 'unicode';
+    } else if (arg === '--language') {
       const value = args[++i];
       if (!['en', 'zh-CN', 'zh-TW'].includes(value)) throw new Error('Invalid option');
       result.language = value;
@@ -76,14 +85,26 @@ async function doctor() {
   } catch { check('ledger', false, 'data directory is not writable'); }
   try { render(normalize(previewPayload()), { color: false, width: 40, stats: previewStats(), theme: cfg.theme, barStyle: cfg.barStyle }); check('render', true); }
   catch { check('render', false); }
-  check('#usage trigger', isUsageTrigger('＃用量', cfg.triggers) && isUsageTrigger(' #U ', cfg.triggers) && !isUsageTrigger('#usage of this API', cfg.triggers));
+  const defaultTrigOk = isUsageTrigger('＃用量', TRIGGERS) && isUsageTrigger(' #U ', TRIGGERS) && !isUsageTrigger('#usage of this API', TRIGGERS);
+  const customSample = cfg.triggers[0];
+  const customTrigOk = Boolean(customSample) && isUsageTrigger(customSample, cfg.triggers) && !isUsageTrigger(`${customSample} of this API`, cfg.triggers);
+  check('#usage trigger', defaultTrigOk && customTrigOk, cfg.triggers.join(', '));
   process.stdout.write(rows.join('\n') + '\n');
   process.exitCode = failed ? 1 : 0;
 }
 
+const isTruthyEnv = value => {
+  const s = String(value || '').trim().toLowerCase();
+  return Boolean(s) && s !== '0' && s !== 'false';
+};
+
 let opts;
 try { opts = options(process.argv.slice(2)); }
-catch { process.stdout.write('Antigrative Dashboard: --\n'); process.exitCode = 1; }
+catch {
+  debug('options');
+  process.stdout.write('Antigrative Dashboard: --\n');
+  process.exitCode = 1;
+}
 if (opts?.help) process.stdout.write(help);
 else if (opts?.doctor) await doctor();
 else if (opts) {
@@ -93,7 +114,7 @@ else if (opts) {
     const payload = opts['preview-argon'] ? previewArgonPayload() : opts.preview ? previewPayload() : await readStdin(MAX_INPUT);
     const metrics = normalize(payload);
     let summary = isPreview ? previewStats() : null;
-    if (!isPreview && !opts['no-ledger'] && !process.env.AG_PULSE_CLI_NO_LEDGER) {
+    if (!isPreview && !opts['no-ledger'] && !isTruthyEnv(process.env.AG_PULSE_CLI_NO_LEDGER)) {
       try {
         const dir = dataDir();
         if (Number.isInteger(payload.terminal_width) && payload.terminal_width >= 20 && payload.terminal_width <= 500) {
@@ -112,14 +133,17 @@ else if (opts) {
     }
     const prefs = await savedPreferences();
     const language = opts.language || prefs.language || 'en';
-    const mergedHidden = [...new Set([...(prefs.barHidden || []), ...(cfg.hidden || [])])];
+    const mergedHidden = hasExplicitHidden()
+      ? (cfg.hidden || [])
+      : [...new Set([...(prefs.barHidden || []), ...(cfg.hidden || [])])];
+    const ascii = opts.glyphs === 'ascii' ? true : opts.glyphs === 'unicode' ? false : asciiGlyphs();
     process.stdout.write((opts.json ? JSON.stringify(metrics) : render(metrics, {
       language,
       width: opts.width || metrics.width,
-      details: !!(opts.details || cfg.details),
+      details: opts.details ?? cfg.details,
       stats: summary,
       hint: !opts['no-hint'] && !mergedHidden.includes('hint'),
-      ascii: opts.ascii || (!opts.unicode && asciiGlyphs()),
+      ascii,
       cacheRateMode: prefs.cacheRateMode || 'avg',
       barHidden: mergedHidden,
       theme: opts.theme || cfg.theme,

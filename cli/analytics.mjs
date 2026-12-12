@@ -29,29 +29,69 @@ const KNOWN_QUOTA_BUCKETS = new Set([
   'gemini-argon-wtu-weekly',
 ]);
 
-const strLen = v => typeof v === 'string'
-  ? v.length
-  : (v && typeof v === 'object' && typeof v.tokens === 'number' && Number.isFinite(v.tokens) ? Math.max(0, v.tokens * 4) : 0);
+const posNum = v => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+const extractText = (value, depth = 0) => {
+  if (value == null || depth > 5) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(v => extractText(v, depth + 1)).filter(Boolean).join('\n');
+  if (typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (value.content !== undefined) return extractText(value.content, depth + 1);
+    return Object.values(value).map(v => extractText(v, depth + 1)).filter(Boolean).join('\n');
+  }
+  return '';
+};
+
+const strLen = v => {
+  if (typeof v === 'string') return v.length;
+  if (v && typeof v === 'object') {
+    if (typeof v.tokens === 'number' && Number.isFinite(v.tokens)) return Math.max(0, v.tokens * 4);
+    const extracted = extractText(v);
+    if (extracted) return extracted.length;
+  }
+  return 0;
+};
+
+function collectSubagentObjectIds(value, ids, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 6) return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSubagentObjectIds(item, ids, depth + 1);
+    return;
+  }
+  if (typeof value.conversationId === 'string' && /^[0-9a-f-]{36}$/i.test(value.conversationId)) {
+    ids.push(value.conversationId);
+  }
+  for (const val of Object.values(value)) {
+    if (val && typeof val === 'object') collectSubagentObjectIds(val, ids, depth + 1);
+  }
+}
 
 function extractSubagentIds(entry) {
-  if (!entry || entry.type === 'USER_INPUT') return [];
-  const serialized = typeof entry.content === 'string'
-    ? entry.content
-    : (entry.content != null ? JSON.stringify(entry.content) : '');
-  if (!serialized || !serialized.includes(SUBAGENT_MARKER)) return [];
+  if (!entry || entry.type === 'USER_INPUT' || entry.type === 'PLANNER_RESPONSE') return [];
   const ids = [];
-  for (const match of serialized.matchAll(SUBAGENT_ID_RE)) {
-    ids.push(match[1]);
+  if (entry.content && typeof entry.content === 'object') {
+    collectSubagentObjectIds(entry.content, ids);
+  }
+  const text = extractText(entry.content);
+  if (text && text.includes(SUBAGENT_MARKER)) {
+    for (const match of text.matchAll(SUBAGENT_ID_RE)) ids.push(match[1]);
   }
   return ids;
 }
 
+const isSafeId = id => typeof id === 'string' && Boolean(id) && !id.includes('/') && !id.includes('\\') && !id.includes('..');
+
 export function inspectConversationTranscript(brainDir, conversationId, { maxBytes = 16 * 1024 * 1024, maxDepth = 5, maxDescendants = 32, timeZone = 'auto' } = {}) {
-  if (typeof brainDir !== 'string' || !brainDir || typeof conversationId !== 'string' || !conversationId) {
+  if (typeof brainDir !== 'string' || !brainDir || !isSafeId(conversationId)) {
     return null;
   }
 
   const readFileSafe = id => {
+    if (!isSafeId(id)) return null;
     try {
       const file = join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
       const st = statSync(file);
@@ -71,14 +111,16 @@ export function inspectConversationTranscript(brainDir, conversationId, { maxByt
   let toolChars = 0;
   let systemChars = 0;
 
-  const visited = new Set([conversationId]);
+  const visited = new Set([conversationId.toLowerCase()]);
   const queue = [];
 
   const enqueueChildren = (ids, depth) => {
     if (depth > maxDepth) return;
     for (const childId of ids) {
-      if (visited.has(childId)) continue;
-      visited.add(childId);
+      if (!isSafeId(childId)) continue;
+      const norm = childId.toLowerCase();
+      if (visited.has(norm)) continue;
+      visited.add(norm);
       queue.push({ id: childId, depth });
     }
   };
@@ -96,7 +138,7 @@ export function inspectConversationTranscript(brainDir, conversationId, { maxByt
     if (
       entry.type === 'COMPACTION' ||
       entry.type === 'CONTEXT_COMPACTION' ||
-      (entry.type === 'CHECKPOINT' && COMPACTION_RE.test(String(entry.content || '')))
+      (entry.type === 'CHECKPOINT' && COMPACTION_RE.test(extractText(entry.content)))
     ) {
       compactions += 1;
     }
@@ -169,14 +211,14 @@ export function inspectConversationTranscript(brainDir, conversationId, { maxByt
       if (!entry || typeof entry !== 'object') continue;
 
       if (entry.type === 'PLANNER_RESPONSE') {
-        const uncached = Number(entry.input_tokens) || 0;
-        const cacheRead = Number(entry.cache_read_tokens) || 0;
-        const cacheWrite = Number(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens) || 0;
-        const output = Number(entry.output_tokens) || 0;
+        const uncached = posNum(entry.input_tokens);
+        const cacheRead = posNum(entry.cache_read_tokens);
+        const cacheWrite = posNum(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens);
+        const output = posNum(entry.output_tokens);
         const total = uncached + cacheRead + cacheWrite + output;
         const rawModel = cleanText(entry.model || 'unknown', 48) || 'unknown';
         const ts = typeof entry.created_at === 'string' ? Date.parse(entry.created_at) : NaN;
-        const day = Number.isFinite(ts) ? dayKey(ts, timeZone) : '';
+        const day = Number.isFinite(ts) ? dayKey(ts, timeZone) : dayKey(Date.now(), timeZone);
         const usdRaw = pricing
           ? pricing.requestCostUsd({ model: rawModel, uncached, cacheRead, cacheWrite, output }, day)
           : 0;
@@ -203,33 +245,40 @@ export function inspectConversationTranscript(brainDir, conversationId, { maxByt
 
 export function analyzeQuotaPace(quotas, familyEvents, { now = Date.now() } = {}) {
   const items = Array.isArray(quotas?.items) ? quotas.items : [];
-  const hasDedicatedArgon = items.some(q => q?.bucketId === 'gemini-argon-wtu-weekly');
+  const resolveId = q => q?.bucketId ?? q?.id;
+  const hasDedicatedArgon = items.some(q => resolveId(q) === 'gemini-argon-wtu-weekly');
   const events = Array.isArray(familyEvents) ? familyEvents : [];
+  const refNow = Number.isFinite(quotas?.savedAt) ? Math.min(now, quotas.savedAt) : now;
   const result = {};
 
   for (const quota of items) {
-    if (!quota || !KNOWN_QUOTA_BUCKETS.has(quota.bucketId)) continue;
+    const bucketId = resolveId(quota);
+    if (!quota || !KNOWN_QUOTA_BUCKETS.has(bucketId)) continue;
     if (quota.disabled) continue;
     if (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0 || quota.remaining > 100) continue;
     if (typeof quota.resetTime !== 'number' || !Number.isFinite(quota.resetTime) || quota.resetTime <= now) continue;
 
-    const windowKind = quota.bucketId.endsWith('-5h') ? '5h' : 'weekly';
+    const windowKind = bucketId.endsWith('-5h') ? '5h' : 'weekly';
     const windowMs = windowKind === '5h' ? 5 * 3600000 : 7 * 86400000;
-    const family = quota.bucketId === 'gemini-argon-wtu-weekly'
+    const family = bucketId === 'gemini-argon-wtu-weekly'
       ? 'gemini-argon'
-      : quota.bucketId.startsWith('3p-') ? '3p' : 'gemini';
+      : bucketId.startsWith('3p-') ? '3p' : 'gemini';
     const windowStart = quota.resetTime - windowMs;
-    const elapsedFraction = Math.max(0, Math.min(1, (now - windowStart) / windowMs));
+    const elapsedFraction = Math.max(0, Math.min(1, (refNow - windowStart) / windowMs));
     const usedFraction = Math.max(0, Math.min(1, 1 - quota.remaining / 100));
 
     let status = null;
     let exhaustInSeconds = null;
     let projectedUsed = null;
-    if (elapsedFraction >= 0.03 && usedFraction > 0) {
+    if (usedFraction >= 1) {
+      status = 'exhausted';
+      projectedUsed = elapsedFraction > 0 ? usedFraction / elapsedFraction : null;
+      exhaustInSeconds = null;
+    } else if (elapsedFraction >= 0.03 && usedFraction > 0) {
       projectedUsed = usedFraction / elapsedFraction;
       status = projectedUsed > 1.0 ? 'early' : projectedUsed >= 0.8 ? 'tight' : 'comfortable';
       exhaustInSeconds = status === 'early'
-        ? Math.max(0, ((1 - usedFraction) * (now - windowStart) / usedFraction) / 1000)
+        ? Math.max(0, ((1 - usedFraction) * (refNow - windowStart) / usedFraction) / 1000)
         : null;
     }
 
@@ -237,10 +286,10 @@ export function analyzeQuotaPace(quotas, familyEvents, { now = Date.now() } = {}
     let observedCostUsd = 0;
     let observedRequests = 0;
     for (const ev of events) {
-      if (!ev || typeof ev.ts !== 'number' || ev.ts < windowStart || ev.ts > now) continue;
+      if (!ev || typeof ev.ts !== 'number' || ev.ts < windowStart || ev.ts > refNow) continue;
       if (ev.family === family || (!hasDedicatedArgon && family === 'gemini' && ev.family === 'gemini-argon')) {
-        observedTokens += Number(ev.tokens) || 0;
-        observedCostUsd += Number(ev.cost) || 0;
+        observedTokens += posNum(ev.tokens);
+        observedCostUsd += posNum(ev.cost);
         observedRequests += 1;
       }
     }
@@ -256,7 +305,7 @@ export function analyzeQuotaPace(quotas, familyEvents, { now = Date.now() } = {}
       estimatedFullUsd = observedCostUsd > 0 ? observedCostUsd / usedFraction : null;
     }
 
-    result[quota.bucketId] = {
+    result[bucketId] = {
       status,
       exhaustInSeconds,
       projectedUsed,
@@ -272,21 +321,25 @@ export function analyzeQuotaPace(quotas, familyEvents, { now = Date.now() } = {}
 
 export function mergeModelStats(rawModelStats, pricing, { limit = 6 } = {}) {
   if (!rawModelStats || typeof rawModelStats !== 'object') return [];
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 6;
+  const aliases = pricing && typeof pricing.buildShortAliases === 'function'
+    ? pricing.buildShortAliases(Object.keys(rawModelStats))
+    : undefined;
   const groups = new Map();
   let grandTotal = 0;
 
   for (const [rawModel, stats] of Object.entries(rawModelStats)) {
     if (!stats || typeof stats !== 'object') continue;
-    const tokens = Number(stats.tokens) || 0;
+    const tokens = posNum(stats.tokens);
     if (tokens <= 0) continue;
-    const cacheRead = Number(stats.cacheRead) || 0;
-    const cacheBase = Number(stats.cacheBase) || 0;
-    const cost = Number(stats.cost) || 0;
+    const cacheRead = posNum(stats.cacheRead);
+    const cacheBase = posNum(stats.cacheBase);
+    const cost = posNum(stats.cost);
 
     let name;
     let tierName;
     if (pricing) {
-      const parsed = pricing.parseModelTier(rawModel);
+      const parsed = pricing.parseModelTier(rawModel, aliases);
       name = parsed.fullName || cleanText(rawModel, 48) || 'Unknown';
       tierName = parsed.tier || 'Default';
     } else {
@@ -310,7 +363,7 @@ export function mergeModelStats(rawModelStats, pricing, { limit = 6 } = {}) {
 
   return [...groups.values()]
     .sort((a, b) => b.tokens - a.tokens)
-    .slice(0, Math.max(1, limit))
+    .slice(0, safeLimit)
     .map(group => ({
       name: group.name,
       tokens: group.tokens,

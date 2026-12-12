@@ -83,29 +83,31 @@ export function normalize(payload) {
 }
 
 export function compact(value) {
-  if (value === null || value === undefined) return '--';
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '--';
+  const abs = Math.abs(value);
   for (const [base, suffix, nextBase, nextSuffix] of [[1e12, 'T', 0, ''], [1e9, 'B', 1e12, 'T'], [1e6, 'M', 1e9, 'B'], [1e3, 'K', 1e6, 'M']]) {
-    if (value >= base) {
+    if (abs >= base) {
       const rounded = Number((value / base).toFixed(1));
-      return nextBase && rounded * base >= nextBase ? `1${nextSuffix}` : `${rounded}${suffix}`;
+      return nextBase && Math.abs(rounded) * base >= nextBase ? `${value < 0 ? '-' : ''}1${nextSuffix}` : `${rounded}${suffix}`;
     }
   }
   return String(Math.round(value));
 }
 
 export function percentage(value, digits = 1) {
-  return value === null || value === undefined ? '--' : `${Number(value.toFixed(digits))}%`;
+  return typeof value !== 'number' || !Number.isFinite(value) ? '--' : `${Number(value.toFixed(digits))}%`;
 }
 
 export function money(value, estimated = false) {
-  if (value === null || value === undefined) return '--';
-  const text = value >= 100 ? value.toFixed(0) : value >= 1 ? value.toFixed(2) : value.toFixed(value >= 0.01 ? 2 : 3);
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '--';
+  const abs = Math.abs(value);
+  const text = abs >= 100 ? value.toFixed(0) : abs >= 1 ? value.toFixed(2) : value.toFixed(abs >= 0.01 ? 2 : 3);
   return `${estimated ? '≈' : ''}$${text}`;
 }
 
 export function duration(ms) {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '--';
-  const seconds = Math.round(ms / 1000);
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '--';
+  const seconds = Math.max(0, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
   return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}m`;
@@ -113,10 +115,12 @@ export function duration(ms) {
 
 export function countdown(quota, now = Date.now()) {
   // Absolute time prevents a replayed reset_in_seconds from looking fresh.
-  const seconds = quota.resetTime !== null ? Math.max(0, (quota.resetTime - now) / 1000) : quota.resetInSeconds;
-  if (seconds === null || seconds === undefined) return null;
-  if (seconds < 60) return '<1m';
-  if (seconds < 3600) return `${Math.ceil(seconds / 60)}m`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h${Math.floor(seconds % 3600 / 60)}m`;
-  return `${Math.floor(seconds / 86400)}d${Math.floor(seconds % 86400 / 3600)}h`;
+  const hasResetTime = quota?.resetTime != null && Number.isFinite(quota.resetTime);
+  const seconds = hasResetTime ? Math.max(0, (quota.resetTime - now) / 1000) : quota?.resetInSeconds;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return null;
+  const safe = Math.max(0, seconds);
+  if (safe < 60) return '<1m';
+  if (safe < 3600) return `${Math.ceil(safe / 60)}m`;
+  if (safe < 86400) return `${Math.floor(safe / 3600)}h${Math.floor(safe % 3600 / 60)}m`;
+  return `${Math.floor(safe / 86400)}d${Math.floor(safe % 86400 / 3600)}h`;
 }

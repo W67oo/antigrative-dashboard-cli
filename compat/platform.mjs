@@ -88,7 +88,10 @@ export function platformPaths({ platform = process.platform, home = homedir(), e
   } else throw new Error('Supported platforms: Windows, Linux, macOS');
   const settings = join(local, 'AntigravityPulse', 'settings.json');
   let saved = {};
-  try { saved=JSON.parse(readFileSync(settings,'utf8').replace(/^\uFEFF/,'')); } catch {}
+  try {
+    const parsed = JSON.parse(readFileSync(settings,'utf8').replace(/^\uFEFF/,''));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) saved = parsed;
+  } catch {}
   const profile = env.AG_PULSE_PROFILE || (typeof saved.profile === 'string' ? saved.profile : null) || join(config, 'Antigravity');
   const profileLog=join(profile,'logs','language_server.log');
   const log=env.AG_PULSE_LOG || (platform==='darwin'?join(home,'Library','Logs','Antigravity','language_server.log'):profileLog);
@@ -109,7 +112,7 @@ export function agentExecutables({ platform = process.platform, home = homedir()
     : platform === 'darwin' ? ['/Applications/Antigravity.app/Contents/Resources',join(home,'Applications','Antigravity.app','Contents','Resources')]
     : ['/opt/Antigravity/resources','/opt/antigravity/resources','/usr/share/antigravity/resources'];
   if (env.AG_PULSE_APP_RESOURCES) roots.unshift(env.AG_PULSE_APP_RESOURCES);
-  try { const saved=JSON.parse(readFileSync(platformPaths({platform,home,env}).settings,'utf8').replace(/^\uFEFF/,''));if(typeof saved.appResources==='string')roots.unshift(saved.appResources); } catch {}
+  try { const parsed=JSON.parse(readFileSync(platformPaths({platform,home,env}).settings,'utf8').replace(/^\uFEFF/,''));if(parsed&&typeof parsed==='object'&&typeof parsed.appResources==='string')roots.unshift(parsed.appResources); } catch {}
   const names = platform === 'win32' ? ['language_server.exe'] : ['language_server',`language_server_${platform === 'darwin' ? 'macos' : 'linux'}_${arch === 'arm64' ? 'arm' : 'x'}64`, `language_server_${platform === 'darwin' ? 'macos' : 'linux'}`];
   const desktopCandidates = roots.flatMap(root => names.map(name => join(root,'bin',name)));
   const hubCandidates = platform === 'linux' || platform === 'darwin' ? hubServerExecutables(home) : [];

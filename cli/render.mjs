@@ -1,25 +1,15 @@
 import { compact, percentage, countdown, money, duration } from './metrics.mjs';
 import { toAscii } from './common.mjs';
-import { THEMES, getTheme, renderBarStrings } from './theme.mjs';
+import { THEMES, getTheme, renderBarStrings, graphemeList, glyphCellWidth } from './theme.mjs';
 
-// Some minimal Node builds lack full ICU; code points are a safe fallback.
-const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-export const clusters = text => segmenter ? [...segmenter.segment(text)].map(item => item.segment) : Array.from(text);
-export function cellWidth(cluster) {
-  if (/^\p{Mark}+$/u.test(cluster)) return 0;
-  if (/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(cluster)) return 2;
-  const code = cluster.codePointAt(0);
-  return code >= 0x1100 && (code <= 0x115f || code === 0x2329 || code === 0x232a ||
-    (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) || (code >= 0xac00 && code <= 0xd7a3) ||
-    (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe10 && code <= 0xfe19) ||
-    (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60) ||
-    (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x20000 && code <= 0x3fffd)) ? 2 : 1;
-}
+export const clusters = graphemeList;
+export const cellWidth = glyphCellWidth;
 export const displayWidth = text => clusters(text).reduce((sum, item) => sum + cellWidth(item), 0);
 export function truncate(text, width) {
-  if (displayWidth(text) <= width) return text;
+  const str = String(text ?? '');
+  if (displayWidth(str) <= width) return str;
   let result = '', used = 0;
-  for (const item of clusters(text)) {
+  for (const item of clusters(str)) {
     const size = cellWidth(item);
     if (used + size > width - 1) break;
     result += item; used += size;
@@ -108,7 +98,7 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
   const l = labels[language] || labels.en;
   const t = typeof theme === 'string' ? getTheme(theme) : (theme || THEMES.default);
   const isDefaultTheme = t.name === 'default';
-  width = Math.max(1, Math.min(500, width));
+  width = Number.isFinite(width) ? Math.max(1, Math.min(500, Math.floor(width))) : 80;
   const baseText = isDefaultTheme ? 39 : t.text;
   const part = (text, code = baseText, bold = false, dim = false) => ({ text, code, bold, dim });
   const subtle = text => isDefaultTheme ? part(text, 39, false, true) : part(text, t.muted, false, false);

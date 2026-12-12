@@ -29,33 +29,47 @@ export function estimateBucketCost(entry, model, date = '') {
   const uncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead - cacheWrite) : (entry.input || 0);
   const output = entry.output || 0;
   if (uncached <= 0 && cacheRead <= 0 && cacheWrite <= 0 && output <= 0) return null;
-  const usd = pricing.requestCostUsd({ model, uncached, cacheRead, cacheWrite, output }, date);
+  const usd = pricing.requestCostUsd({
+    model,
+    uncached,
+    cacheRead,
+    cacheWrite,
+    output,
+    requests: Math.max(1, entry.requests || 1),
+  }, date || dayKey(Date.now()));
   return typeof usd === 'number' && Number.isFinite(usd) && usd > 0 ? usd : null;
 }
 
 export function estimateDayCost(dayEntry, date = '', fallbackModel = null) {
   const pricing = getPricing();
   if (!pricing || !dayEntry) return 0;
+  const effectiveDate = date || dayKey(Date.now());
   const models = Object.entries(dayEntry.models || {});
-  const totalTok = models.reduce((sum, [, v]) => sum + (Number(v.input) || 0) + (Number(v.output) || 0), 0);
+  const totalIn = models.reduce((sum, [, v]) => sum + (Number(v.input) || 0), 0);
+  const totalOut = models.reduce((sum, [, v]) => sum + (Number(v.output) || 0), 0);
+  const totalTok = totalIn + totalOut;
   if (!models.length || totalTok <= 0) {
-    return estimateBucketCost(dayEntry, fallbackModel, date) || 0;
+    return estimateBucketCost(dayEntry, fallbackModel, effectiveDate) || 0;
   }
   const cacheRead = dayEntry.cacheRead || 0;
   const cacheWrite = dayEntry.cacheWrite || 0;
   const cacheBase = dayEntry.cacheBase || 0;
   const totalUncached = cacheBase > 0 ? Math.max(0, cacheBase - cacheRead - cacheWrite) : (dayEntry.input || 0);
+  const totalReqs = Math.max(1, dayEntry.requests || 1);
   let usd = 0;
   for (const [model, v] of models) {
     const mIn = Number(v.input) || 0, mOut = Number(v.output) || 0;
-    const share = (mIn + mOut) / totalTok;
+    const tokShare = (mIn + mOut) / totalTok;
+    const inShare = totalIn > 0 ? mIn / totalIn : tokShare;
+    const reqEst = Math.max(1, Math.round(totalReqs * tokShare));
     const c = pricing.requestCostUsd({
       model,
-      uncached: totalUncached * share,
-      cacheRead: cacheRead * share,
-      cacheWrite: cacheWrite * share,
+      uncached: totalUncached * inShare,
+      cacheRead: cacheRead * inShare,
+      cacheWrite: cacheWrite * inShare,
       output: mOut,
-    }, date);
+      requests: reqEst,
+    }, effectiveDate);
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) usd += c;
   }
   return usd;
@@ -75,8 +89,11 @@ const folder = dir => join(dir, 'conversations');
 
 const tzFormatters = new Map();
 function tzParts(time, timeZone = 'auto') {
+  const d = new Date(time);
+  if (!Number.isFinite(d.getTime())) {
+    return { year: '1970', month: '01', day: '01', hour: 0 };
+  }
   if (!timeZone || timeZone === 'auto') {
-    const d = new Date(time);
     return {
       year: String(d.getFullYear()),
       month: String(d.getMonth() + 1).padStart(2, '0'),
@@ -100,7 +117,7 @@ function tzParts(time, timeZone = 'auto') {
       return tzParts(time, 'auto');
     }
   }
-  const parts = fmt.formatToParts(new Date(time));
+  const parts = fmt.formatToParts(d);
   const map = {};
   for (const p of parts) {
     if (p.type !== 'literal') map[p.type] = p.value;
@@ -119,6 +136,13 @@ export function dayKey(time, timeZone = 'auto') {
   return `${year}-${month}-${day}`;
 }
 
+export function shiftDayKey(isoDate, deltaDays) {
+  const [y, m, d] = String(isoDate || '').split('-').map(Number);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return String(isoDate || '');
+  const dt = new Date(Date.UTC(y, m - 1, d + (Number.isFinite(deltaDays) ? Math.trunc(deltaDays) : 0)));
+  return dt.toISOString().slice(0, 10);
+}
+
 export function mmddKey(time, timeZone = 'auto') {
   const { month, day } = tzParts(time, timeZone);
   return `${month}/${day}`;
@@ -134,11 +158,13 @@ export const bucket = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
 function empty(key, now) {
   return { schema: SCHEMA, key, model: null, modelId: null, firstSeen: now, lastSeen: now, baseline: null, last: null,
     totals: null, request: null, context: null, quotas: null, observed: bucket(), genMs: 0,
-    days: {}, turn: null, lastTurn: null };
+    days: {}, turn: null, lastTurn: null, pendingTurn: null };
 }
 
 const delta = (current, previous) => current !== null && previous !== null && previous !== undefined && current >= previous
   ? current - previous : 0;
+
+const hasTurnActivity = entry => !!(entry && (entry.input > 0 || entry.output > 0 || entry.requests > 0));
 
 export function update(previous, metrics, key, now = Date.now(), { timeZone = 'auto' } = {}) {
   const record = previous && previous.schema === SCHEMA && previous.key === key ? structuredClone(previous) : empty(key, now);
@@ -185,18 +211,37 @@ export function update(previous, metrics, key, now = Date.now(), { timeZone = 'a
     }
   }
 
-  // Turns: busy after idle starts one, idle ends it.
-  if (busy(metrics.state) && !record.turn) record.turn = { start: now, ...bucket(), genMs: 0 };
+  // Turns: busy starts one; any non-busy state ends it.
+  if (busy(metrics.state) && !record.turn) {
+    record.turn = { start: now, ...bucket(), genMs: 0 };
+    record.pendingTurn = null;
+  }
   if (record.turn) {
     if (changed) add(record.turn);
     record.turn.genMs += gen;
-    if (metrics.state === 'idle') {
-      if (record.turn.input > 0 || record.turn.output > 0 || record.turn.requests > 0) {
+    if (!busy(metrics.state)) {
+      if (hasTurnActivity(record.turn)) {
         record.lastTurn = { ...record.turn, end: now };
+        record.pendingTurn = null;
+      } else {
+        record.pendingTurn = { ...record.turn, end: now };
       }
       record.turn = null;
     }
-  } else if (changed && record.lastTurn && now - record.lastTurn.end < LATE_MS) add(record.lastTurn);
+  } else if (changed) {
+    if (record.pendingTurn && now >= record.pendingTurn.end && now - record.pendingTurn.end < LATE_MS) {
+      add(record.pendingTurn);
+      if (hasTurnActivity(record.pendingTurn)) {
+        record.lastTurn = record.pendingTurn;
+        record.pendingTurn = null;
+      }
+    } else if (record.lastTurn && now >= record.lastTurn.end && now - record.lastTurn.end < LATE_MS) {
+      add(record.lastTurn);
+    }
+  }
+  if (record.pendingTurn && (now < record.pendingTurn.end || now - record.pendingTurn.end >= LATE_MS)) {
+    record.pendingTurn = null;
+  }
 
   record.last = { t: now, state: metrics.state, input: totals.input, output: totals.output, cost, usage: usageKey };
   record.lastSeen = now;
@@ -247,15 +292,15 @@ export function load(dir, key) {
   } catch { return null; }
 }
 
-export function cleanupStaleTmp(dir, maxAgeMs = 60000, now = Date.now()) {
+function sweepTmpInDir(targetDir, maxAgeMs, now) {
   let removed = 0;
   try {
-    const convDir = folder(dir);
-    for (const name of readdirSync(convDir)) {
+    for (const name of readdirSync(targetDir)) {
       if (!name.endsWith('.tmp')) continue;
       try {
-        const file = join(convDir, name);
-        if (statSync(file).mtimeMs < now - maxAgeMs) {
+        const file = join(targetDir, name);
+        const st = statSync(file);
+        if (st.isFile() && st.mtimeMs < now - maxAgeMs) {
           rmSync(file, { force: true });
           removed++;
         }
@@ -263,6 +308,10 @@ export function cleanupStaleTmp(dir, maxAgeMs = 60000, now = Date.now()) {
     }
   } catch {}
   return removed;
+}
+
+export function cleanupStaleTmp(dir, maxAgeMs = 60000, now = Date.now()) {
+  return sweepTmpInDir(folder(dir), maxAgeMs, now) + sweepTmpInDir(dir, maxAgeMs, now);
 }
 
 export function save(dir, record) {
@@ -278,10 +327,19 @@ export function save(dir, record) {
 }
 
 export function loadAll(dir, { since = 0, limit = 1000 } = {}) {
+  const convDir = folder(dir);
   let names = [];
-  try { names = readdirSync(folder(dir)).filter(name => KEY.test(name.slice(0, -5)) && name.endsWith('.json')); } catch { return []; }
+  try { names = readdirSync(convDir).filter(name => KEY.test(name.slice(0, -5)) && name.endsWith('.json')); } catch { return []; }
+  const entries = [];
+  for (const name of names) {
+    try {
+      const st = statSync(join(convDir, name));
+      if (st.isFile()) entries.push({ name, mtimeMs: st.mtimeMs });
+    } catch {}
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const records = [];
-  for (const name of names.slice(0, limit * 2)) {
+  for (const { name } of entries.slice(0, limit * 2)) {
     const record = load(dir, name.slice(0, -5));
     if (record && record.lastSeen >= since) records.push(record);
   }

@@ -3,11 +3,12 @@ import json
 import base64
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -23,8 +24,8 @@ RUNTIME_FILES = ('cli/analytics.mjs', 'cli/common.mjs', 'cli/config.mjs', 'cli/h
                  'cli/render.mjs', 'cli/report.mjs', 'cli/samples.mjs', 'cli/statusline.mjs',
                  'cli/theme.mjs', 'cli/usage.mjs', 'compat/platform.mjs',
                  'compat/preferences.mjs', 'compat/pricing.cjs')
-# A .cmd path agy can pass to `cmd /c` unquoted: no spaces or CMD metacharacters.
-SAFE_CMD_PATH = re.compile(r'^[A-Za-z]:\\[^\s"%!^&|<>()]*$')
+# A .cmd path agy can pass to `cmd /c` unquoted: safe ASCII chars only (no spaces or CMD delimiters).
+SAFE_CMD_PATH = re.compile(r'^[A-Za-z]:\\[A-Za-z0-9._\\-]+$')
 
 
 def display_path(path):
@@ -68,13 +69,22 @@ def hooks_path(home):
 
 
 def data_path(home):
+    override = (os.environ.get('AG_PULSE_CLI_DATA') or '').strip()
+    if override:
+        return Path(override)
     return Path(home) / '.gemini' / 'antigravity-cli' / 'antigrative-dashboard-data'
 
 
 def regular(path):
-    # Includes Windows junctions (is_symlink alone does not cover them).
-    if path.is_symlink() or (path.exists() and path.resolve() != path.absolute()):
+    # Check only whether the target entry itself is a symlink or junction, allowing symlinked ancestors like /var -> /private/var.
+    if path.is_symlink():
         raise RuntimeError('CLI installation paths must not contain symlinks or junctions.')
+    if hasattr(os.path, 'isjunction') and os.path.isjunction(path):
+        raise RuntimeError('CLI installation paths must not contain symlinks or junctions.')
+    if path.exists():
+        expected = path.parent.resolve() / path.name
+        if path.resolve() != expected:
+            raise RuntimeError('CLI installation paths must not contain symlinks or junctions.')
 
 
 def verify_root(root):
@@ -82,8 +92,12 @@ def verify_root(root):
     if root.exists():
         if read(root / 'installation.json').get('name') != NAME:
             raise RuntimeError('CLI destination is not our installation; refusing to overwrite it.')
+        root_resolved = root.resolve()
         for child in root.rglob('*'):
             regular(child)
+            resolved_child = child.resolve()
+            if resolved_child != root_resolved and root_resolved not in resolved_child.parents:
+                raise RuntimeError('CLI destination contains an escaping path.')
 
 
 @contextmanager
@@ -99,7 +113,7 @@ def locked(base):
         os.close(fd)
         yield
     finally:
-        lock.unlink()
+        lock.unlink(missing_ok=True)
 
 
 def command(node, script, language=None, platform=None, details=False):
@@ -141,9 +155,10 @@ def windows_shim(node, root, script, language=None, details=False):
     Returns (path, body) or None when the paths cannot be expressed safely, in
     which case the PowerShell encoded transport is used instead."""
     node = str(node)
-    if not node.isascii() or any(char in node for char in '%"\r\n\x00'):
+    if not node.isascii() or any(char in node for char in '%"!\r\n\x00'):
         return None
-    target = (root if hasattr(root, 'joinpath') else Path(root)) / (Path(script).stem + '.cmd')
+    base = root if hasattr(root, 'joinpath') else (PureWindowsPath(root) if isinstance(root, str) and '\\' in root else Path(root))
+    target = base / (PureWindowsPath(script).stem + '.cmd')
     if not SAFE_CMD_PATH.match(str(target)):
         return None
     if language and language not in LANGUAGES:
@@ -213,13 +228,25 @@ def install(source, home, node=None, language=None, hook=True, details=False):
         if root.exists() and (state.get('name') != NAME or state.get('schema') != 1):
             raise RuntimeError('CLI recovery record is missing or invalid; refusing to overwrite the installation.')
         owned = owns(current, state)
+        prev_hook_cmds = state.get('hookCommands', []) if isinstance(state.get('hookCommands'), list) else []
+        prev_hook_created = state.get('hookCreatedFile') if 'hookCreatedFile' in state else None
         if not owned:
             state = {'name': NAME, 'schema': 1, 'previousPresent': 'statusLine' in config, 'previous': current}
+            if prev_hook_cmds:
+                state['hookCommands'] = prev_hook_cmds
+            if prev_hook_created is not None:
+                state['hookCreatedFile'] = prev_hook_created
         elif state.get('name') != NAME or state.get('schema') != 1:
             raise RuntimeError('CLI recovery record has an incompatible shape.')
         # Save recovery BEFORE changing the setting, retaining prior backup on upgrades.
         state['commands'] = list(dict.fromkeys(([current['command']] if owned else []) + [installed_command]))
         state['command'] = installed_command
+        state['installOptions'] = {
+            'node': str(node),
+            'language': language,
+            'details': bool(details),
+            'hook': bool(hook),
+        }
         hook_owned = HOOK_NAME in hooks
         if hook or hook_owned:
             # Remember every command we registered so later upgrades and uninstall recognise them.
@@ -229,27 +256,46 @@ def install(source, home, node=None, language=None, hook=True, details=False):
         write(backup, state)
         root.mkdir(parents=True, exist_ok=True)
         write(root / 'installation.json', {'name': NAME, 'schema': 1})
+        keep_rel = set(RUNTIME_FILES) | {'installation.json'}
         for name in RUNTIME_FILES:
             target = root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(Path(source) / name, target)
+        active_shims = set()
         for shim in (status_shim, hook_shim if hook else None):
             if shim:
                 shim[0].write_bytes(shim[1].encode('ascii'))
+                active_shims.add(shim[0].relative_to(root).as_posix())
+        keep_rel |= active_shims
+        # Prune stale files or obsolete .cmd shims left from previous versions.
+        for item in sorted(root.rglob('*'), reverse=True):
+            rel = item.relative_to(root).as_posix()
+            if item.is_file() and rel not in keep_rel:
+                item.unlink(missing_ok=True)
+            elif item.is_dir():
+                try:
+                    item.rmdir()
+                except OSError:
+                    pass
         if (settings.read_bytes() if settings.exists() else None) != before:
             raise RuntimeError('CLI settings changed during installation; retry without overwriting concurrent edits.')
         if (hooks_file.read_bytes() if hooks_file.exists() else None) != hooks_before:
             raise RuntimeError('hooks.json changed during installation; retry without overwriting concurrent edits.')
-        config['statusLine'] = {**(current if owned else {}), 'type': 'command', 'command': installed_command, 'enabled': True}
+        prev_enabled = current.get('enabled', True) if (owned and isinstance(current, dict)) else True
+        config['statusLine'] = {**(current if owned else {}), 'type': 'command', 'command': installed_command, 'enabled': prev_enabled}
         write(settings, config)
         if hook:
-            hooks[HOOK_NAME] = {'PreInvocation': [{'type': 'command', 'command': hook_command, 'timeout': 10}]}
+            prev_hook = hooks.get(HOOK_NAME) if isinstance(hooks.get(HOOK_NAME), dict) else {}
+            new_hook = {'PreInvocation': [{'type': 'command', 'command': hook_command, 'timeout': 10}]}
+            if 'enabled' in prev_hook:
+                new_hook['enabled'] = prev_hook['enabled']
+            hooks[HOOK_NAME] = new_hook
             write(hooks_file, hooks)
         elif hook_owned:
             remove_hook(hooks_file, hooks, state)
     print('CLI status line installed:', display_path(root))
     if hook:
-        print(display_path('Usage details: type #usage (or #u, #用量, ##) in agy; answered locally without a model call.'))
+        print(display_path('Usage details: type ## (or #usage), #m, or #h in agy; answered locally without a model call.'))
     print('Reopen agy to load it. Desktop installation and statistics are unchanged.')
 
 
@@ -273,10 +319,15 @@ def uninstall(home):
         regular(hooks_file)
         verify_root(root)
         before = settings.read_bytes() if settings.exists() else None
+        hooks_before = hooks_file.read_bytes() if hooks_file.exists() else None
         state, config = read(backup), read(settings)
         if state.get('name') != NAME or state.get('schema') != 1:
             raise RuntimeError('Missing or invalid CLI recovery record; refusing to remove runtime.')
         hooks = read(hooks_file)
+        if (settings.read_bytes() if settings.exists() else None) != before:
+            raise RuntimeError('CLI settings changed during uninstall; retry without overwriting concurrent edits.')
+        if (hooks_file.read_bytes() if hooks_file.exists() else None) != hooks_before:
+            raise RuntimeError('hooks.json changed during uninstall; retry without overwriting concurrent edits.')
         if owns_hook(hooks.get(HOOK_NAME), state):
             # A replacement entry under our name, written by someone else, is preserved.
             remove_hook(hooks_file, hooks, state)
@@ -286,8 +337,6 @@ def uninstall(home):
                 config['statusLine'] = state.get('previous')
             else:
                 config.pop('statusLine', None)
-            if (settings.read_bytes() if settings.exists() else None) != before:
-                raise RuntimeError('CLI settings changed during uninstall; retry without overwriting concurrent edits.')
             write(settings, config)
         # Preserve a replacement configured by the user after installation.
         if root.exists():
@@ -314,24 +363,31 @@ def status(home):
                       'directory': str(root), 'settings': str(settings)}, indent=2))
 
 
-def clean(home, max_age_seconds=0):
-    conv_dir = data_path(home) / 'conversations'
-    if not conv_dir.exists():
-        print('Cleaned 0 stale temporary files.')
+def _sweep_tmp_dir(target_dir, max_age_seconds, now):
+    if not target_dir.exists():
         return 0
     removed = 0
-    for file in conv_dir.glob('*.tmp'):
+    for file in target_dir.glob('*.tmp'):
         if file.is_symlink() or not file.is_file():
             continue
-        if max_age_seconds <= 0 or (time.time() - file.stat().st_mtime) >= max_age_seconds:
+        if max_age_seconds <= 0 or (now - file.stat().st_mtime) >= max_age_seconds:
             file.unlink(missing_ok=True)
             removed += 1
-    print(f'Cleaned {removed} stale temporary file(s) from {display_path(conv_dir)}.')
+    return removed
+
+
+def clean(home, max_age_seconds=60):
+    root_dir = data_path(home)
+    conv_dir = root_dir / 'conversations'
+    now = time.time()
+    removed = _sweep_tmp_dir(conv_dir, max_age_seconds, now) + _sweep_tmp_dir(root_dir, max_age_seconds, now)
+    print(f'Cleaned {removed} stale temporary file(s) from {display_path(root_dir)}.')
     return removed
 
 
 GITHUB_REPO_RE = re.compile(r'^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$')
 SIMPLE_REPO_RE = re.compile(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$')
+SAFE_BRANCH_RE = re.compile(r'^[A-Za-z0-9._/-]{1,80}$')
 
 
 def _parse_github_repo(value):
@@ -346,8 +402,19 @@ def _parse_github_repo(value):
     return match.group(1) if match else None
 
 
+def _git_env():
+    env = dict(os.environ)
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    if not env.get('DBUS_SESSION_BUS_ADDRESS'):
+        env['DBUS_SESSION_BUS_ADDRESS'] = 'disabled:'
+    return env
+
+
 def _resolve_update_sources(source_dir, home, pkg):
-    cfg = read(data_path(home) / 'config.json')
+    try:
+        cfg = read(data_path(home) / 'config.json')
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError):
+        cfg = {}
     cfg_update = cfg.get('update') if isinstance(cfg.get('update'), dict) else {}
 
     repo_field = pkg.get('repository')
@@ -358,10 +425,11 @@ def _resolve_update_sources(source_dir, home, pkg):
     git_fork = None
     git_branch = None
     if (source_dir / '.git').exists():
+        env = _git_env()
         try:
             remote_res = subprocess.run(
                 ['git', '-C', str(source_dir), 'remote', 'get-url', 'origin'],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=env,
             )
             git_fork = _parse_github_repo(remote_res.stdout.strip())
         except (OSError, subprocess.CalledProcessError):
@@ -369,7 +437,7 @@ def _resolve_update_sources(source_dir, home, pkg):
         try:
             branch_res = subprocess.run(
                 ['git', '-C', str(source_dir), 'rev-parse', '--abbrev-ref', 'HEAD'],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=env,
             )
             b = branch_res.stdout.strip()
             if b and b != 'HEAD':
@@ -377,18 +445,22 @@ def _resolve_update_sources(source_dir, home, pkg):
         except (OSError, subprocess.CalledProcessError):
             pass
 
+    cfg_branch = cfg_update.get('forkBranch')
+    cfg_branch_str = cfg_branch.strip() if isinstance(cfg_branch, str) else ''
+    if cfg_branch_str and (not SAFE_BRANCH_RE.match(cfg_branch_str) or cfg_branch_str.startswith('-')):
+        cfg_branch_str = ''
+
+    env_branch = (os.environ.get('AG_PULSE_CLI_FORK_BRANCH') or '').strip()
+    if env_branch and (not SAFE_BRANCH_RE.match(env_branch) or env_branch.startswith('-')):
+        env_branch = ''
+
     fork_repo = (
         _parse_github_repo(os.environ.get('AG_PULSE_CLI_FORK_REPO'))
         or _parse_github_repo(cfg_update.get('forkRepo'))
         or git_fork
         or pkg_fork
     )
-    fork_branch = (
-        (os.environ.get('AG_PULSE_CLI_FORK_BRANCH') or '').strip()
-        or (cfg_update.get('forkBranch') or '').strip()
-        or git_branch
-        or 'main'
-    )
+    fork_branch = env_branch or cfg_branch_str or git_branch or 'main'
     upstream_repo = (
         _parse_github_repo(os.environ.get('AG_PULSE_CLI_UPSTREAM_REPO'))
         or _parse_github_repo(cfg_update.get('upstreamRepo'))
@@ -429,11 +501,12 @@ def update(source_dir, home, source='fork', apply=False, force=False):
     fork_repo, fork_branch, upstream_repo = _resolve_update_sources(source_dir, home, pkg)
 
     local_commit = None
+    git_env = _git_env()
     if (source_dir / '.git').exists():
         try:
             res = subprocess.run(
                 ['git', '-C', str(source_dir), 'rev-parse', '--short', 'HEAD'],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=git_env,
             )
             local_commit = res.stdout.strip() or None
         except (OSError, subprocess.CalledProcessError):
@@ -500,27 +573,56 @@ def update(source_dir, home, source='fork', apply=False, force=False):
     if not apply:
         return 0
 
-    _, settings, _, _ = paths(home)
+    _, settings, _, backup = paths(home)
     hooks_file = hooks_path(home)
-    cur_cmd = (read(settings).get('statusLine') or {}).get('command', '')
-    lang = None
-    lang_match = re.search(r'--language\s+(en|zh-CN|zh-TW)\b', cur_cmd)
-    if lang_match:
-        lang = lang_match.group(1)
-    details = '--details' in cur_cmd
-    hook = HOOK_NAME in read(hooks_file)
+    state = read(backup)
+    saved_opts = state.get('installOptions') if isinstance(state.get('installOptions'), dict) else None
+    if saved_opts:
+        node_opt = saved_opts.get('node')
+        lang = saved_opts.get('language') if saved_opts.get('language') in LANGUAGES else None
+        details = bool(saved_opts.get('details', False))
+        hook = bool(saved_opts.get('hook', True))
+    else:
+        node_opt = None
+        raw_cmd = (read(settings).get('statusLine') or {}).get('command')
+        cur_cmd = raw_cmd if isinstance(raw_cmd, str) else ''
+        lang = None
+        lang_match = re.search(r'--language\s+(en|zh-CN|zh-TW)\b', cur_cmd)
+        if lang_match:
+            lang = lang_match.group(1)
+        details = '--details' in cur_cmd
+        hook = (HOOK_NAME in read(hooks_file)) if cur_cmd else True
 
     if source == 'fork':
         if not (source_dir / '.git').exists():
             raise RuntimeError(f'Local source directory is not a git clone of {fork_label}.')
+        branch_res = subprocess.run(
+            ['git', '-C', str(source_dir), 'rev-parse', '--abbrev-ref', 'HEAD'],
+            capture_output=True, text=True, check=True, env=git_env,
+        )
+        cur_branch = branch_res.stdout.strip()
+        if cur_branch == 'HEAD':
+            raise RuntimeError('Local repository is in detached HEAD state; checkout your branch before updating.')
+        if cur_branch != fork_branch:
+            raise RuntimeError(f'Current branch "{cur_branch}" does not match target branch "{fork_branch}".')
         status_res = subprocess.run(
             ['git', '-C', str(source_dir), 'status', '--porcelain'],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, env=git_env,
         )
         if status_res.stdout.strip() and not force:
             raise RuntimeError('Local repository has uncommitted changes; commit/stash or pass --force.')
-        subprocess.run(['git', '-C', str(source_dir), 'pull', '--ff-only', 'origin', fork_branch], check=True)
-        install(source_dir, home, language=lang, hook=hook, details=details)
+        subprocess.run(['git', '-C', str(source_dir), 'pull', '--ff-only', 'origin', fork_branch], check=True, env=git_env)
+        # Re-execute manage.py install-cli in a fresh process so newly pulled RUNTIME_FILES and lifecycle code apply.
+        cmd = [sys.executable, str(source_dir / 'manage.py'), 'install-cli']
+        if node_opt:
+            cmd.extend(['--node', str(node_opt)])
+        if lang:
+            cmd.extend(['--language', lang])
+        if details:
+            cmd.append('--details')
+        if not hook:
+            cmd.append('--no-hook')
+        subprocess.run(cmd, check=True)
         print('Updated CLI adapter from fork and re-deployed to runtime.')
         return 0
 
@@ -532,11 +634,13 @@ def update(source_dir, home, source='fork', apply=False, force=False):
 
     if not zip_asset or not zip_asset.get('browser_download_url'):
         raise RuntimeError('Upstream release does not include a downloadable ZIP asset.')
-    ver = tag.lstrip('v')
+    raw_ver = str(tag).lstrip('v').strip()
+    ver = re.sub(r'[^A-Za-z0-9._-]', '', raw_ver)
     if not ver or tag == 'unknown':
         raise RuntimeError('Upstream release tag_name is missing.')
 
-    zip_name = zip_asset.get('name') or f'antigrative-dashboard-{ver}.zip'
+    raw_zip_name = Path(str(zip_asset.get('name') or f'antigrative-dashboard-{ver}.zip')).name
+    zip_name = re.sub(r'[^A-Za-z0-9._-]', '_', raw_zip_name)
     zip_dest = source_dir.parent / zip_name
     try:
         _download_file(zip_asset['browser_download_url'], zip_dest)
@@ -545,7 +649,8 @@ def update(source_dir, home, source='fork', apply=False, force=False):
 
     expected_hashes = []
     if sha_asset and sha_asset.get('browser_download_url'):
-        sha_name = sha_asset.get('name') or f'{zip_name}.sha256'
+        raw_sha_name = Path(str(sha_asset.get('name') or f'{zip_name}.sha256')).name
+        sha_name = re.sub(r'[^A-Za-z0-9._-]', '_', raw_sha_name)
         sha_dest = source_dir.parent / sha_name
         try:
             _download_file(sha_asset['browser_download_url'], sha_dest)
@@ -565,10 +670,11 @@ def update(source_dir, home, source='fork', apply=False, force=False):
         raise RuntimeError('Upstream release did not provide a SHA256 checksum; refusing to extract.')
 
     actual_sha = hashlib.sha256(zip_dest.read_bytes()).hexdigest().lower()
-    if any(expected != actual_sha for expected in expected_hashes):
-        raise RuntimeError(
-            f'SHA256 verification failed for {zip_dest.name}: expected {expected_hashes[0]}, got {actual_sha}.'
-        )
+    for expected in expected_hashes:
+        if expected != actual_sha:
+            raise RuntimeError(
+                f'SHA256 verification failed for {zip_dest.name}: expected {expected}, got {actual_sha}.'
+            )
 
     extract_dir = source_dir.parent / f'antigrative-dashboard-{ver}'
     if extract_dir.resolve() == source_dir.resolve():

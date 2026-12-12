@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // Interactive arrow-key TUI selector for Antigrative Dashboard CLI.
 // Run via: python3 manage.py menu-cli  (or `node cli/menu.mjs [--print]`)
-import { loadConfig, saveConfig, resetConfig, detectViewportWidth } from './config.mjs';
+import readline from 'node:readline';
+import { loadConfig, saveConfig, resetConfig, detectViewportWidth, NAMED_COLORS } from './config.mjs';
 import { savedLanguage, colorEnabled, asciiGlyphs, toAscii } from './common.mjs';
-import { THEME_NAMES, BAR_STYLES, REPORT_STYLES, getTheme, renderRailCard, wrapAnsiLine } from './theme.mjs';
+import { THEME_NAMES, BAR_STYLES, REPORT_STYLES, getTheme, renderRailCard, wrapAnsiLine, textDisplayWidth } from './theme.mjs';
 import { normalize } from './metrics.mjs';
 import { render } from './render.mjs';
 import { previewPayload, previewStats } from './samples.mjs';
 
-const HOOK_COLORS = ['auto', 'white', 'green', 'cyan', 'yellow', 'magenta', 'default'];
+const HOOK_COLORS = ['auto', ...Object.keys(NAMED_COLORS)];
 
 const LABELS = {
   en: {
@@ -22,6 +23,7 @@ const LABELS = {
     preview: 'Live StatusLine Preview',
     keys: '↑↓ Move · ←→/Enter Change & Save · 1-5 Theme · q Quit',
     saved: 'Saved! Status line updates immediately inside agy.',
+    closed: 'Menu closed (no changes made).',
     noTty: 'Interactive menu requires a TTY terminal. Use `python3 manage.py config-cli` or `#m` in agy.',
   },
   'zh-CN': {
@@ -35,6 +37,7 @@ const LABELS = {
     preview: '状态栏实时预览',
     keys: '↑↓ 选择行 · ←→/回车 切换并保存 · 1-5 切主题 · q 退出',
     saved: '已实时保存！agy 状态栏下次刷新即刻生效。',
+    closed: '已退出选单（未修改配置）。',
     noTty: '交互选单需要 TTY 终端；当前环境请使用 `python3 manage.py config-cli` 或在 agy 内输入 `#m`。',
   },
   'zh-TW': {
@@ -48,32 +51,54 @@ const LABELS = {
     preview: '狀態列即時預覽',
     keys: '↑↓ 選擇行 · ←→/Enter 切換並儲存 · 1-5 切主題 · q 離開',
     saved: '已即時儲存！agy 狀態列下次刷新即刻生效。',
+    closed: '已離開選單（未修改設定）。',
     noTty: '互動選單需要 TTY 終端；目前環境請使用 `python3 manage.py config-cli` 或在 agy 內輸入 `#m`。',
   },
 };
 
-const args = process.argv.slice(2);
-const printOnly = args.includes('--print');
-const helpMode = args.includes('--help') || args.includes('-h');
+const helpText = `Antigrative Dashboard interactive menu
+  --language en|zh-CN|zh-TW  Override display language
+  --print                    Render one static menu + live preview frame and exit
+  --no-color                 Disable ANSI colors
+  --help | -h                Show this help
+`;
 
-if (helpMode) {
-  process.stdout.write(`Antigrative Dashboard interactive menu
-  --print   Render one static menu + live preview frame and exit
-  --help    Show this help
-`);
+const args = process.argv.slice(2);
+const opts = {};
+try {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--print') opts.print = true;
+    else if (arg === '--no-color') opts.noColor = true;
+    else if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--language') {
+      const val = args[++i];
+      if (!['en', 'zh-CN', 'zh-TW'].includes(val)) throw new Error(`Invalid --language "${val ?? ''}"`);
+      opts.language = val;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+} catch (error) {
+  process.stderr.write(`Antigrative Dashboard: ${error.message}\n`);
+  process.exit(1);
+}
+
+if (opts.help) {
+  process.stdout.write(helpText);
   process.exit(0);
 }
 
-const langArgIdx = args.indexOf('--language');
-const explicitLang = langArgIdx >= 0 ? args[langArgIdx + 1] : null;
-const language = explicitLang || (await savedLanguage()) || 'zh-CN';
+const language = opts.language || (await savedLanguage()) || 'en';
 const l = LABELS[language] || LABELS.en;
 const ascii = asciiGlyphs();
-const color = !args.includes('--no-color') && colorEnabled();
+const color = !opts.noColor && colorEnabled();
 
 let cfg = loadConfig();
 let cursor = 0;
 let statusNote = '';
+let statusError = false;
+let dirty = false;
 
 const cycle = (list, cur, delta) => {
   const idx = list.indexOf(cur);
@@ -83,8 +108,8 @@ const cycle = (list, cur, delta) => {
 
 function buildFrame() {
   const width = detectViewportWidth({ stream: process.stdout, fallback: 68 });
-  const cardWidth = Math.max(28, Math.min(80, width));
-  const innerW = Math.max(20, cardWidth - 2);
+  const cardWidth = Math.max(24, Math.min(80, width));
+  const innerW = Math.max(18, cardWidth - 2);
   const t = getTheme(cfg.theme);
   const isDefault = t.name === 'default';
   const base = isDefault ? '39' : t.text;
@@ -92,31 +117,43 @@ function buildFrame() {
   const muted = txt => !color ? txt : isDefault ? `\x1b[2m${txt}\x1b[0m` : `\x1b[${t.muted}m${txt}\x1b[0m`;
 
   const rowValues = [
-    { label: l.theme, choices: THEME_NAMES, current: cfg.theme, colorCode: t.primary },
-    { label: l.bar, choices: BAR_STYLES, current: cfg.barStyle, colorCode: t.accent },
-    { label: l.report, choices: REPORT_STYLES, current: cfg.reportStyle, colorCode: t.cache },
-    { label: l.hookColor, choices: HOOK_COLORS, current: cfg.hookBaseColor, colorCode: t.cost },
-    { label: l.reset, choices: null, current: null, colorCode: t.warn },
+    { label: l.theme, choices: THEME_NAMES, current: cfg.theme, colorCode: t.primary, numbered: true },
+    { label: l.bar, choices: BAR_STYLES, current: cfg.barStyle, colorCode: t.accent, numbered: false },
+    { label: l.report, choices: REPORT_STYLES, current: cfg.reportStyle, colorCode: t.cache, numbered: false },
+    {
+      label: l.hookColor,
+      choices: HOOK_COLORS.includes(cfg.hookBaseColor) ? HOOK_COLORS : [...HOOK_COLORS, cfg.hookBaseColor],
+      current: cfg.hookBaseColor,
+      colorCode: t.cost,
+      numbered: false,
+    },
+    { label: l.reset, choices: null, current: null, colorCode: t.warn, numbered: false },
   ];
+
+  const labelW = Math.max(...rowValues.map(r => textDisplayWidth(r.label)));
+  const padLabel = text => text + ' '.repeat(Math.max(1, labelW - textDisplayWidth(text) + 1));
 
   const menuBody = [];
   rowValues.forEach((item, idx) => {
     const selected = idx === cursor;
     const pointer = selected ? paint(ascii ? '>' : '▸', t.accent, true) : ' ';
-    const nameStr = paint(item.label.padEnd(10, ' '), selected ? t.primary : base, selected);
+    const nameStr = paint(padLabel(item.label), selected ? t.primary : base, selected);
     if (!item.choices) {
-      menuBody.push(`${pointer} ${nameStr}  ${muted(l.resetHint)}`);
+      menuBody.push(`${pointer} ${nameStr}${muted(l.resetHint)}`);
       return;
     }
-    const pills = item.choices.map(opt => opt === item.current
-      ? paint(`[${opt}]`, item.colorCode, true)
-      : muted(opt)).join(' · ');
-    menuBody.push(`${pointer} ${nameStr}  ${pills}`);
+    const pills = item.choices.map((opt, optIdx) => {
+      const tag = item.numbered ? `${optIdx + 1}:${opt}` : opt;
+      return opt === item.current
+        ? paint(`[${tag}]`, item.colorCode, true)
+        : muted(tag);
+    }).join(' · ');
+    menuBody.push(`${pointer} ${nameStr}${pills}`);
   });
 
   if (statusNote) {
     menuBody.push('');
-    menuBody.push(paint(statusNote, t.good, true));
+    menuBody.push(paint(statusNote, statusError ? t.danger : t.good, true));
   }
 
   const previewLines = render(normalize(previewPayload()), {
@@ -144,7 +181,7 @@ function buildFrame() {
   return ascii ? toAscii(out) : out;
 }
 
-if (printOnly) {
+if (opts.print) {
   process.stdout.write(buildFrame() + '\n');
   process.exit(0);
 }
@@ -154,77 +191,113 @@ if (!process.stdin.isTTY || !process.stdout.isTTY) {
   process.exit(1);
 }
 
-const draw = () => {
-  process.stdout.write('\x1b[H\x1b[2J' + buildFrame() + '\n');
-};
-
+let cleanedUp = false;
 const cleanup = () => {
+  if (cleanedUp) return;
+  cleanedUp = true;
   try {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
   } catch {}
-  process.stdin.pause();
-  process.stdout.write('\x1b[?25h');
+  try { process.stdin.pause(); } catch {}
+  try { process.stdout.write('\x1b[?25h'); } catch {}
+};
+
+const draw = () => {
+  try {
+    process.stdout.write('\x1b[H\x1b[2J' + buildFrame() + '\n');
+  } catch {}
 };
 
 const applyDelta = delta => {
-  if (cursor === 0) {
-    cfg = saveConfig({ theme: cycle(THEME_NAMES, cfg.theme, delta) });
-    statusNote = `✓ ${l.theme}: ${cfg.theme}`;
-  } else if (cursor === 1) {
-    cfg = saveConfig({ barStyle: cycle(BAR_STYLES, cfg.barStyle, delta) });
-    statusNote = `✓ ${l.bar}: ${cfg.barStyle}`;
-  } else if (cursor === 2) {
-    cfg = saveConfig({ reportStyle: cycle(REPORT_STYLES, cfg.reportStyle, delta) });
-    statusNote = `✓ ${l.report}: ${cfg.reportStyle}`;
-  } else if (cursor === 3) {
-    cfg = saveConfig({ hookBaseColor: cycle(HOOK_COLORS, cfg.hookBaseColor, delta) });
-    statusNote = `✓ ${l.hookColor}: ${cfg.hookBaseColor}`;
-  } else if (cursor === 4) {
-    cfg = resetConfig();
-    statusNote = `✓ ${l.reset}`;
+  try {
+    if (cursor === 0) {
+      saveConfig({ theme: cycle(THEME_NAMES, cfg.theme, delta) });
+      cfg = loadConfig();
+      statusNote = `✓ ${l.theme}: ${cfg.theme}`;
+    } else if (cursor === 1) {
+      saveConfig({ barStyle: cycle(BAR_STYLES, cfg.barStyle, delta) });
+      cfg = loadConfig();
+      statusNote = `✓ ${l.bar}: ${cfg.barStyle}`;
+    } else if (cursor === 2) {
+      saveConfig({ reportStyle: cycle(REPORT_STYLES, cfg.reportStyle, delta) });
+      cfg = loadConfig();
+      statusNote = `✓ ${l.report}: ${cfg.reportStyle}`;
+    } else if (cursor === 3) {
+      saveConfig({ hookBaseColor: cycle(HOOK_COLORS, cfg.hookBaseColor, delta) });
+      cfg = loadConfig();
+      statusNote = `✓ ${l.hookColor}: ${cfg.hookBaseColor}`;
+    } else if (cursor === 4) {
+      resetConfig();
+      cfg = loadConfig();
+      statusNote = `✓ ${l.reset}`;
+    }
+    statusError = false;
+    dirty = true;
+  } catch (error) {
+    statusNote = `× ${error?.message || 'Save failed'}`;
+    statusError = true;
   }
   draw();
 };
 
+process.stdout.on('error', err => {
+  if (err?.code === 'EPIPE') finish();
+});
+process.on('exit', cleanup);
+
+readline.emitKeypressEvents(process.stdin);
 process.stdout.write('\x1b[?25l');
 process.stdin.setRawMode(true);
 process.stdin.resume();
-process.stdin.setEncoding('utf8');
 draw();
 
 const onResize = () => draw();
 process.stdout.on('resize', onResize);
 
-const finish = () => {
+let finished = false;
+function finish() {
+  if (finished) return;
+  finished = true;
   process.stdout.off('resize', onResize);
   cleanup();
-  process.stdout.write(`\n${l.saved} (${cfg.theme} · ${cfg.barStyle} · ${cfg.reportStyle} · hook=${cfg.hookBaseColor})\n`);
+  const msg = dirty ? l.saved : l.closed;
+  process.stdout.write(`\n${msg} (${cfg.theme} · ${cfg.barStyle} · ${cfg.reportStyle} · hook=${cfg.hookBaseColor})\n`);
   process.exit(0);
-};
+}
 
 process.on('SIGINT', finish);
 process.on('SIGTERM', finish);
+process.stdin.on('end', finish);
 
-process.stdin.on('data', chunk => {
-  if (chunk === '\u0003' || chunk === 'q' || chunk === 'Q' || chunk === '\x1b') {
+process.stdin.on('keypress', (str, key) => {
+  if (!key) return;
+  if ((key.ctrl && key.name === 'c') || key.name === 'escape' || str === 'q' || str === 'Q') {
     finish();
     return;
   }
-  if (chunk === '\x1b[A' || chunk === 'k' || chunk === 'K') {
+  if (key.name === 'up' || str === 'k' || str === 'K') {
     cursor = (cursor + 4) % 5;
     draw();
-  } else if (chunk === '\x1b[B' || chunk === 'j' || chunk === 'J') {
+  } else if (key.name === 'down' || str === 'j' || str === 'J') {
     cursor = (cursor + 1) % 5;
     draw();
-  } else if (chunk === '\x1b[D' || chunk === 'h' || chunk === 'H') {
+  } else if (key.name === 'left' || str === 'h' || str === 'H') {
     applyDelta(-1);
-  } else if (chunk === '\x1b[C' || chunk === 'l' || chunk === 'L' || chunk === ' ' || chunk === '\r' || chunk === '\n') {
+  } else if (key.name === 'right' || key.name === 'return' || key.name === 'space' || str === 'l' || str === 'L') {
     applyDelta(1);
-  } else if (/^[1-5]$/.test(chunk)) {
-    const picked = THEME_NAMES[Number(chunk) - 1];
+  } else if (str && /^[1-5]$/.test(str)) {
+    const picked = THEME_NAMES[Number(str) - 1];
     if (picked) {
-      cfg = saveConfig({ theme: picked });
-      statusNote = `✓ ${l.theme}: ${cfg.theme}`;
+      try {
+        saveConfig({ theme: picked });
+        cfg = loadConfig();
+        statusNote = `✓ ${l.theme}: ${cfg.theme}`;
+        statusError = false;
+        dirty = true;
+      } catch (error) {
+        statusNote = `× ${error?.message || 'Save failed'}`;
+        statusError = true;
+      }
       draw();
     }
   }

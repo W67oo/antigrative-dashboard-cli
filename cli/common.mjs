@@ -1,4 +1,4 @@
-// Small helpers shared by the status line, the #usage hook and the usage command.
+// Small helpers shared by the status line, the #usage/#menu/#help hook and the usage command.
 
 export class InputError extends Error {
   constructor(code) { super(code); this.code = code; }
@@ -18,7 +18,8 @@ export async function readStdin(limit, stream = process.stdin) {
 // Diagnostics name only the failing stage; payload text and exception
 // messages (which can quote input) are never printed.
 export function debug(stage) {
-  if (process.env.AG_PULSE_CLI_DEBUG) process.stderr.write(`antigrative-dashboard: ${stage}\n`);
+  const flag = String(process.env.AG_PULSE_CLI_DEBUG || '').trim().toLowerCase();
+  if (flag && flag !== '0' && flag !== 'false') process.stderr.write(`antigrative-dashboard: ${stage}\n`);
 }
 
 export async function savedPreferences() {
@@ -41,48 +42,63 @@ export async function savedLanguage() {
 // the full-width ＃ and full-width letters some keyboards produce.
 export const TRIGGERS = ['#usage', '#u', '#用量', '##'];
 export function isUsageTrigger(text, triggers = TRIGGERS) {
-  if (typeof text !== 'string' || text.length > 40) return false;
-  const list = Array.isArray(triggers) && triggers.length ? triggers : TRIGGERS;
+  if (typeof text !== 'string' || text.length > 128) return false;
   const normalized = text.normalize('NFKC').trim().toLowerCase();
-  return list.some(item => typeof item === 'string' && item.normalize('NFKC').trim().toLowerCase() === normalized);
+  if (!normalized || normalized.length > 40) return false;
+  const list = Array.isArray(triggers) && triggers.length ? triggers : TRIGGERS;
+  return list.some(item => {
+    if (typeof item !== 'string') return false;
+    const t = item.normalize('NFKC').trim().toLowerCase();
+    return Boolean(t) && t === normalized;
+  });
 }
 
 export function isHelpTrigger(text) {
-  if (typeof text !== 'string' || text.length > 40) return false;
-  return /^#(?:help|h|帮助)$/i.test(text.normalize('NFKC').trim());
+  if (typeof text !== 'string' || text.length > 128) return false;
+  const normalized = text.normalize('NFKC').trim();
+  if (normalized.length > 40) return false;
+  return /^#(?:help|h|帮助|幫助|说明|說明)$/i.test(normalized);
 }
 
-const THEME_ALIASES = {
-  '1': 'tokyo', t: 'tokyo', tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
-  '2': 'catppuccin', c: 'catppuccin', catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
-  '3': 'emerald', e: 'emerald', emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
-  '4': 'mono', m: 'mono', mono: 'mono', '极简': 'mono', '黑白': 'mono',
-  '5': 'default', d: 'default', default: 'default', '默认': 'default', '经典': 'default',
-  n: '__next__', next: '__next__', '+': '__next__',
-  '0': '__reset__', r: '__reset__', reset: '__reset__', '重置': '__reset__',
-};
+const mapOf = obj => Object.assign(Object.create(null), obj);
 
-const BAR_ALIASES = {
+const THEME_ALIASES = mapOf({
+  '1': 'tokyo', t: 'tokyo', tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo', '東京': 'tokyo',
+  '2': 'catppuccin', c: 'catppuccin', catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin', '貓': 'catppuccin',
+  '3': 'emerald', e: 'emerald', emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald', '綠': 'emerald',
+  '4': 'mono', m: 'mono', mono: 'mono', '极简': 'mono', '極簡': 'mono', '黑白': 'mono',
+  '5': 'default', d: 'default', default: 'default', '默认': 'default', '預設': 'default', '经典': 'default', '經典': 'default',
+  n: '__next__', next: '__next__', '+': '__next__',
+});
+
+const BAR_ALIASES = mapOf({
   '1': 'smooth', s: 'smooth', smooth: 'smooth', '平滑': 'smooth',
-  '2': 'block', b: 'block', block: 'block', '方块': 'block',
-  '3': 'pill', p: 'pill', pill: 'pill', '胶囊': 'pill',
-  '4': 'dots', d: 'dots', dots: 'dots', '圆点': 'dots',
+  '2': 'block', b: 'block', block: 'block', '方块': 'block', '方塊': 'block',
+  '3': 'pill', p: 'pill', pill: 'pill', '胶囊': 'pill', '膠囊': 'pill',
+  '4': 'dots', d: 'dots', dots: 'dots', '圆点': 'dots', '圓點': 'dots',
   n: '__next__', next: '__next__', '+': '__next__',
-};
+});
 
-const STYLE_ALIASES = {
+const STYLE_ALIASES = mapOf({
   '1': 'card', c: 'card', card: 'card', '卡片': 'card',
-  '2': 'plain', p: 'plain', plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
+  '2': 'plain', p: 'plain', plain: 'plain', '简洁': 'plain', '簡潔': 'plain', '纯文本': 'plain', '純文字': 'plain',
   n: '__next__', next: '__next__', '+': '__next__',
-};
+});
 
-const DIRECT_BAR_ONLY = { smooth: 'smooth', block: 'block', pill: 'pill', dots: 'dots', '平滑': 'smooth', '方块': 'block', '胶囊': 'pill', '圆点': 'dots' };
-const DIRECT_STYLE_ONLY = { card: 'card', plain: 'plain', '卡片': 'card', '简洁': 'plain', '纯文本': 'plain' };
+const DIRECT_BAR_ONLY = mapOf({
+  smooth: 'smooth', block: 'block', pill: 'pill', dots: 'dots',
+  '平滑': 'smooth', '方块': 'block', '方塊': 'block', '胶囊': 'pill', '膠囊': 'pill', '圆点': 'dots', '圓點': 'dots',
+});
+const DIRECT_STYLE_ONLY = mapOf({
+  card: 'card', plain: 'plain',
+  '卡片': 'card', '简洁': 'plain', '簡潔': 'plain', '纯文本': 'plain', '純文字': 'plain',
+});
 
 export function parseMenuCommand(text) {
-  if (typeof text !== 'string' || text.length > 40) return null;
+  if (typeof text !== 'string' || text.length > 128) return null;
   const normalized = text.normalize('NFKC').trim();
-  const match = normalized.match(/^#(?:m|menu|菜单)(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
+  if (normalized.length > 40) return null;
+  const match = normalized.match(/^#(?:m|menu|菜单|選單)(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
   if (!match) return null;
 
   const arg1 = match[1] || null;
@@ -91,10 +107,10 @@ export function parseMenuCommand(text) {
 
   const a1 = arg1.toLowerCase();
   if (!arg2) {
-    if (['0', 'r', 'reset', '重置'].includes(a1)) return { kind: 'reset', rawValue: arg1, resolved: '__reset__' };
-    if (['t', 'theme', '主题'].includes(a1)) return { kind: 'theme', rawValue: arg1, resolved: '__next__' };
-    if (['b', 'bar', '进度条'].includes(a1)) return { kind: 'bar', rawValue: arg1, resolved: '__next__' };
-    if (['s', 'style', '样式'].includes(a1)) return { kind: 'style', rawValue: arg1, resolved: '__next__' };
+    if (['0', 'r', 'reset', '重置', '重設'].includes(a1)) return { kind: 'reset', rawValue: arg1, resolved: '__reset__' };
+    if (['t', 'theme', '主题', '主題'].includes(a1)) return { kind: 'theme', rawValue: arg1, resolved: '__next__' };
+    if (['b', 'bar', '进度条', '進度條'].includes(a1)) return { kind: 'bar', rawValue: arg1, resolved: '__next__' };
+    if (['s', 'style', '样式', '樣式'].includes(a1)) return { kind: 'style', rawValue: arg1, resolved: '__next__' };
     if (Object.hasOwn(THEME_ALIASES, a1)) return { kind: 'theme', rawValue: arg1, resolved: THEME_ALIASES[a1] };
     if (Object.hasOwn(DIRECT_BAR_ONLY, a1)) return { kind: 'bar', rawValue: arg1, resolved: DIRECT_BAR_ONLY[a1] };
     if (Object.hasOwn(DIRECT_STYLE_ONLY, a1)) return { kind: 'style', rawValue: arg1, resolved: DIRECT_STYLE_ONLY[a1] };
@@ -102,9 +118,18 @@ export function parseMenuCommand(text) {
   }
 
   const a2 = arg2.toLowerCase();
-  if (['t', 'theme', '主题'].includes(a1)) return { kind: 'theme', rawValue: arg2, resolved: THEME_ALIASES[a2] || '__invalid__' };
-  if (['b', 'bar', '进度条'].includes(a1)) return { kind: 'bar', rawValue: arg2, resolved: BAR_ALIASES[a2] || '__invalid__' };
-  if (['s', 'style', '样式'].includes(a1)) return { kind: 'style', rawValue: arg2, resolved: STYLE_ALIASES[a2] || '__invalid__' };
+  if (['t', 'theme', '主题', '主題'].includes(a1)) {
+    if (['r', '0', 'reset', '重置', '重設'].includes(a2)) return { kind: 'theme', rawValue: arg2, resolved: 'tokyo' };
+    return { kind: 'theme', rawValue: arg2, resolved: Object.hasOwn(THEME_ALIASES, a2) ? THEME_ALIASES[a2] : '__invalid__' };
+  }
+  if (['b', 'bar', '进度条', '進度條'].includes(a1)) {
+    if (['r', '0', 'reset', '重置', '重設'].includes(a2)) return { kind: 'bar', rawValue: arg2, resolved: 'smooth' };
+    return { kind: 'bar', rawValue: arg2, resolved: Object.hasOwn(BAR_ALIASES, a2) ? BAR_ALIASES[a2] : '__invalid__' };
+  }
+  if (['s', 'style', '样式', '樣式'].includes(a1)) {
+    if (['r', '0', 'reset', '重置', '重設'].includes(a2)) return { kind: 'style', rawValue: arg2, resolved: 'card' };
+    return { kind: 'style', rawValue: arg2, resolved: Object.hasOwn(STYLE_ALIASES, a2) ? STYLE_ALIASES[a2] : '__invalid__' };
+  }
   return null;
 }
 
@@ -119,14 +144,14 @@ export function fromCli(payload) {
 // symbols and draws hollow boxes. Every replacement keeps the same cell width.
 const ASCII = {
   '█': '#', '░': '-', '▁': '_', '▂': '.', '▃': ':', '▄': '-', '▅': '=', '▆': '+', '▇': '*',
-  '▏': '=', '▎': '=', '▍': '=', '▌': '=', '▋': '=', '▊': '=', '▉': '=',
+  '▉': '=', '▊': '=', '▋': '=', '▌': '=', '▍': '=', '▎': '=', '▏': '=',
   '▰': '#', '▱': '-', '○': 'o',
   '╭': '+', '╮': '+', '╰': '+', '╯': '+', '│': '|',
-  '▸': '>', '◈': '*', '⚡': '!', '◷': '@', '→': '>', '–': '-', '🗜': 'C', '✓': 'v', '×': 'x',
+  '▸': '>', '◈': '*', '⚡': '!', '◷': '@', '→': '>', '←': '<', '–': '-', '—': '-', '🗜': 'C', '✓': 'v', '×': 'x',
   '·': '|', '●': '*', '↑': '^', '↓': 'v', '≈': '~', '↻': '~', '─': '-', '…': '.',
 };
-const ASCII_RE = /[█░▁-▉▰▱○╭╮╰╯│▸◈⚡◷→–✓×·●↑↓≈↻─…]/g;
-export const toAscii = text => text.replace(ASCII_RE, char => ASCII[char] ?? char).replace(/🗜/g, 'C');
+const ASCII_RE = /[█░▁-▏▰▱○╭╮╰╯│▸◈⚡◷→←–—✓×·●↑↓≈↻─…]/g;
+export const toAscii = text => String(text ?? '').replace(ASCII_RE, char => ASCII[char] ?? char).replace(/🗜/g, 'C');
 
 // AG_PULSE_CLI_GLYPHS=ascii|unicode forces a mode. Otherwise only a Windows
 // session with no modern-terminal marker (Windows Terminal, VS Code, ConEmu,

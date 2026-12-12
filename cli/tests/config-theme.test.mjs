@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   THEME_NAMES,
   BAR_STYLES,
@@ -33,9 +34,9 @@ import { previewPayload, previewStats } from '../samples.mjs';
 import { renderReport } from '../report.mjs';
 
 const strip = text => text.replace(/\x1b\[[\d;]*m/g, '');
-const hookScript = new URL('../hook.mjs', import.meta.url).pathname;
-const statuslineScript = new URL('../statusline.mjs', import.meta.url).pathname;
-const menuScript = new URL('../menu.mjs', import.meta.url).pathname;
+const hookScript = fileURLToPath(new URL('../hook.mjs', import.meta.url));
+const statuslineScript = fileURLToPath(new URL('../statusline.mjs', import.meta.url));
+const menuScript = fileURLToPath(new URL('../menu.mjs', import.meta.url));
 
 test('config.mjs loads defaults, validates patches, handles corrupted JSON, and honors env overrides', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pulse-cfg-'));
@@ -276,7 +277,7 @@ test('lifecycle.py resolves fork and upstream dynamically without hardcoded repo
       repository: { type: 'git', url: 'https://github.com/example-owner/example-fork.git' },
       upstream: 'example-upstream/antigrative-dashboard',
     }));
-    const lifecyclePath = new URL('../lifecycle.py', import.meta.url).pathname;
+    const lifecyclePath = fileURLToPath(new URL('../lifecycle.py', import.meta.url));
     const py = `
 import importlib.util, os
 spec = importlib.util.spec_from_file_location('lc', ${JSON.stringify(lifecyclePath)})
@@ -285,7 +286,8 @@ spec.loader.exec_module(m)
 pkg = m.read(m.Path(${JSON.stringify(dir)}) / 'package.json')
 print('|'.join(m._resolve_update_sources(m.Path(${JSON.stringify(dir)}), m.Path(${JSON.stringify(dir)}), pkg)))
 `;
-    const res = spawnSync('python3', ['-c', py], { encoding: 'utf8' });
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const res = spawnSync(pyBin, ['-c', py], { encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.stdout.trim(), 'example-owner/example-fork|main|example-upstream/antigrative-dashboard');
   } finally {
@@ -340,7 +342,7 @@ test('hook.mjs handles #help/#h and unified #m/#menu switching cleanly', () => {
     // 1. #help & #h list the 3 unified commands; #help me passes through
     const helpOut = JSON.parse(runHook('#h').stdout);
     const helpMsg = strip(helpOut.injectSteps?.[0]?.errorMessage?.userMessage || '');
-    assert.match(helpMsg, /## \/ #u \/ #usage/);
+    assert.match(helpMsg, /#usage \/ #u/);
     assert.match(helpMsg, /#m \/ #menu/);
     assert.match(helpMsg, /#h \/ #help/);
     assert.equal(runHook('#help me please').stdout.trim(), '{}');

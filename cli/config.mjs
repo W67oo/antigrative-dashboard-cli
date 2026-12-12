@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { THEME_NAMES, BAR_STYLES, REPORT_STYLES, getTheme } from './theme.mjs';
 
 export const HIDEABLE_MODULES = ['speed', 'cache', 'tokens', 'cost', 'turn', 'quota', 'hint'];
+export const RESERVED_TRIGGERS = new Set(['#m', '#menu', '#菜单', '#選單', '#h', '#help', '#帮助', '#幫助', '#说明', '#說明']);
 
 export const NAMED_COLORS = {
   white: '37',
@@ -83,22 +84,28 @@ export function detectViewportWidth({ payload = null, dir, env = process.env, ho
     const n = Number(value);
     return Number.isInteger(n) && n >= 20 && n <= 500 ? n : null;
   };
+  const margin = Number.isFinite(chromeMargin) ? Math.max(0, Math.floor(chromeMargin)) : 0;
+  const safeFallback = Number.isFinite(fallback) ? Math.max(20, Math.min(500, Math.floor(fallback))) : 48;
+  const payloadWidth = payload?.terminal_width ?? payload?.terminalWidth;
   let detected = validWidth(env.AG_PULSE_CLI_WIDTH)
-    ?? validWidth(payload?.terminal_width)
+    ?? validWidth(payloadWidth)
     ?? (stream?.isTTY ? validWidth(stream.columns) : null)
     ?? validWidth(env.COLUMNS);
   if (detected === null) {
     detected = validWidth(readStoredRaw(viewportPath({ dir, env, home })).width);
   }
-  const base = detected ?? fallback;
-  return Math.max(24, Math.min(200, base - Math.max(0, chromeMargin)));
+  const base = detected ?? safeFallback;
+  const afterMargin = Math.max(16, base - margin);
+  return Math.min(base, Math.min(200, Math.max(base >= 24 + margin ? 24 : 16, afterMargin)));
 }
 
 export function isValidTimezone(tz) {
-  if (tz === 'auto') return true;
-  if (typeof tz !== 'string' || !tz.trim() || tz.length > 64) return false;
+  if (typeof tz !== 'string') return false;
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  if (trimmed.toLowerCase() === 'auto') return true;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
     return true;
   } catch {
     return false;
@@ -110,7 +117,8 @@ export function isValidColorSpec(spec) {
   if (typeof spec !== 'string') return false;
   const trimmed = spec.trim();
   if (!trimmed || trimmed.length > 24) return false;
-  if (trimmed === 'auto' || Object.hasOwn(NAMED_COLORS, trimmed.toLowerCase())) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'auto' || Object.hasOwn(NAMED_COLORS, lower)) return true;
   return SGR_RE.test(trimmed);
 }
 
@@ -134,6 +142,8 @@ const numIn = (val, min, max, fallback) => {
   return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
 };
 
+const isReservedTrigger = value => RESERVED_TRIGGERS.has(String(value || '').normalize('NFKC').trim().toLowerCase());
+
 const cleanTriggers = (list, fallback) => {
   if (!Array.isArray(list)) return [...fallback];
   const out = [];
@@ -143,7 +153,7 @@ const cleanTriggers = (list, fallback) => {
     const trimmed = item.trim();
     if (!trimmed || trimmed.length > 40) continue;
     const norm = trimmed.normalize('NFKC').toLowerCase();
-    if (seen.has(norm)) continue;
+    if (RESERVED_TRIGGERS.has(norm) || seen.has(norm)) continue;
     seen.add(norm);
     out.push(trimmed);
     if (out.length >= 16) break;
@@ -156,26 +166,35 @@ const cleanHidden = list => {
   return HIDEABLE_MODULES.filter(m => list.includes(m));
 };
 
+const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const BRANCH_RE = /^[A-Za-z0-9._/-]{1,80}$/;
+
 const cleanRepo = (val, fallback = '') => {
   if (typeof val !== 'string') return fallback;
   const trimmed = val.trim();
   if (!trimmed) return '';
-  return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(trimmed) ? trimmed : fallback;
+  return REPO_RE.test(trimmed) ? trimmed : fallback;
 };
 
 const cleanBranch = (val, fallback = '') => {
   if (typeof val !== 'string') return fallback;
   const trimmed = val.trim();
   if (!trimmed) return '';
-  return /^[A-Za-z0-9._/-]{1,80}$/.test(trimmed) && !trimmed.startsWith('-') ? trimmed : fallback;
+  return BRANCH_RE.test(trimmed) && !trimmed.startsWith('-') ? trimmed : fallback;
+};
+
+const cleanSeparator = (val, fallback = DEFAULT_CONFIG.separator) => {
+  if (typeof val !== 'string') return fallback;
+  const sanitized = val.replace(/[\r\n\x00-\x1f\x7f]/g, '');
+  return sanitized.length > 0 && sanitized.length <= 8 ? sanitized : fallback;
 };
 
 export function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const th = src.thresholds && typeof src.thresholds === 'object' ? src.thresholds : {};
-  const bw = src.barWidths && typeof src.barWidths === 'object' ? src.barWidths : {};
-  const lm = src.limits && typeof src.limits === 'object' ? src.limits : {};
-  const up = src.update && typeof src.update === 'object' ? src.update : {};
+  const th = src.thresholds && typeof src.thresholds === 'object' && !Array.isArray(src.thresholds) ? src.thresholds : {};
+  const bw = src.barWidths && typeof src.barWidths === 'object' && !Array.isArray(src.barWidths) ? src.barWidths : {};
+  const lm = src.limits && typeof src.limits === 'object' && !Array.isArray(src.limits) ? src.limits : {};
+  const up = src.update && typeof src.update === 'object' && !Array.isArray(src.update) ? src.update : {};
 
   let contextWarn = numIn(th.contextWarn, 1, 99, DEFAULT_CONFIG.thresholds.contextWarn);
   let contextDanger = numIn(th.contextDanger, 2, 100, DEFAULT_CONFIG.thresholds.contextDanger);
@@ -197,10 +216,8 @@ export function normalizeConfig(raw) {
     barStyle: BAR_STYLES.includes(src.barStyle) ? src.barStyle : DEFAULT_CONFIG.barStyle,
     reportStyle: REPORT_STYLES.includes(src.reportStyle) ? src.reportStyle : DEFAULT_CONFIG.reportStyle,
     hookBaseColor: isValidColorSpec(src.hookBaseColor) ? src.hookBaseColor.trim() : DEFAULT_CONFIG.hookBaseColor,
-    separator: typeof src.separator === 'string' && src.separator.length > 0 && src.separator.length <= 8
-      ? src.separator.replace(/[\r\n\x00-\x1f\x7f]/g, '') || DEFAULT_CONFIG.separator
-      : DEFAULT_CONFIG.separator,
-    timezone: isValidTimezone(src.timezone) ? (src.timezone === 'auto' ? 'auto' : src.timezone.trim()) : DEFAULT_CONFIG.timezone,
+    separator: cleanSeparator(src.separator, DEFAULT_CONFIG.separator),
+    timezone: isValidTimezone(src.timezone) ? (src.timezone.trim().toLowerCase() === 'auto' ? 'auto' : src.timezone.trim()) : DEFAULT_CONFIG.timezone,
     triggers: cleanTriggers(src.triggers, DEFAULT_CONFIG.triggers),
     hidden: cleanHidden(src.hidden),
     details: typeof src.details === 'boolean' ? src.details : DEFAULT_CONFIG.details,
@@ -241,24 +258,30 @@ function readStoredRaw(file) {
   }
 }
 
+export function hasExplicitHidden({ dir, env = process.env, home = homedir() } = {}) {
+  if (typeof env.AG_PULSE_CLI_HIDDEN === 'string' && env.AG_PULSE_CLI_HIDDEN.trim() !== '') return true;
+  const stored = readStoredRaw(configPath({ dir, env, home }));
+  return Object.hasOwn(stored, 'hidden') && Array.isArray(stored.hidden);
+}
+
 export function loadConfig({ dir, env = process.env, home = homedir() } = {}) {
   const file = configPath({ dir, env, home });
   const base = normalizeConfig(readStoredRaw(file));
 
-  const envTheme = env.AG_PULSE_CLI_THEME;
+  const envTheme = typeof env.AG_PULSE_CLI_THEME === 'string' ? env.AG_PULSE_CLI_THEME.trim().toLowerCase() : '';
   if (THEME_NAMES.includes(envTheme)) base.theme = envTheme;
 
-  const envBar = env.AG_PULSE_CLI_BAR_STYLE;
+  const envBar = typeof env.AG_PULSE_CLI_BAR_STYLE === 'string' ? env.AG_PULSE_CLI_BAR_STYLE.trim().toLowerCase() : '';
   if (BAR_STYLES.includes(envBar)) base.barStyle = envBar;
 
-  const envReport = env.AG_PULSE_CLI_REPORT_STYLE;
+  const envReport = typeof env.AG_PULSE_CLI_REPORT_STYLE === 'string' ? env.AG_PULSE_CLI_REPORT_STYLE.trim().toLowerCase() : '';
   if (REPORT_STYLES.includes(envReport)) base.reportStyle = envReport;
 
   const envHook = env.AG_PULSE_CLI_HOOK_COLOR;
   if (isValidColorSpec(envHook)) base.hookBaseColor = envHook.trim();
 
   const envTz = env.AG_PULSE_CLI_TZ;
-  if (isValidTimezone(envTz)) base.timezone = envTz === 'auto' ? 'auto' : envTz.trim();
+  if (isValidTimezone(envTz)) base.timezone = envTz.trim().toLowerCase() === 'auto' ? 'auto' : envTz.trim();
 
   if (typeof env.AG_PULSE_CLI_TRIGGERS === 'string' && env.AG_PULSE_CLI_TRIGGERS.trim()) {
     base.triggers = cleanTriggers(env.AG_PULSE_CLI_TRIGGERS.split(','), base.triggers);
@@ -266,13 +289,17 @@ export function loadConfig({ dir, env = process.env, home = homedir() } = {}) {
 
   if (typeof env.AG_PULSE_CLI_HIDDEN === 'string') {
     const raw = env.AG_PULSE_CLI_HIDDEN.trim();
-    base.hidden = raw === 'none' || raw === ''
-      ? []
-      : cleanHidden(raw.split(',').map(s => s.trim()).filter(Boolean));
+    if (raw.toLowerCase() === 'none') {
+      base.hidden = [];
+    } else if (raw) {
+      const parsed = cleanHidden(raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+      if (parsed.length) base.hidden = parsed;
+    }
   }
 
-  if (env.AG_PULSE_CLI_DETAILS === '1' || env.AG_PULSE_CLI_DETAILS === 'true') base.details = true;
-  else if (env.AG_PULSE_CLI_DETAILS === '0' || env.AG_PULSE_CLI_DETAILS === 'false') base.details = false;
+  const envDetails = typeof env.AG_PULSE_CLI_DETAILS === 'string' ? env.AG_PULSE_CLI_DETAILS.trim().toLowerCase() : '';
+  if (envDetails === '1' || envDetails === 'true' || envDetails === 'on') base.details = true;
+  else if (envDetails === '0' || envDetails === 'false' || envDetails === 'off') base.details = false;
 
   if (env.AG_PULSE_CLI_WATCH_MS !== undefined) {
     base.limits.watchIntervalMs = intIn(env.AG_PULSE_CLI_WATCH_MS, 500, 60000, base.limits.watchIntervalMs);
@@ -298,8 +325,20 @@ function writeAtomic(file, obj) {
   }
 }
 
+const isPlainObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const checkInt = (name, val, min, max) => {
+  if (!Number.isInteger(val) || val < min || val > max) {
+    throw new Error(`Invalid ${name} (${val}). Expected integer ${min}..${max}.`);
+  }
+};
+const checkNum = (name, val, min, max) => {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) {
+    throw new Error(`Invalid ${name} (${val}). Expected number ${min}..${max}.`);
+  }
+};
+
 export function saveConfig(patch, { dir, env = process.env, home = homedir() } = {}) {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+  if (!isPlainObj(patch)) {
     throw new Error('Invalid config patch object.');
   }
 
@@ -314,6 +353,11 @@ export function saveConfig(patch, { dir, env = process.env, home = homedir() } =
   }
   if (Object.hasOwn(patch, 'hookBaseColor') && !isValidColorSpec(patch.hookBaseColor)) {
     throw new Error(`Invalid hookBaseColor "${patch.hookBaseColor}". Expected auto, color name, or ANSI SGR digits.`);
+  }
+  if (Object.hasOwn(patch, 'separator')) {
+    if (typeof patch.separator !== 'string' || cleanSeparator(patch.separator, '') === '') {
+      throw new Error('Invalid separator; expected 1..8 non-control characters.');
+    }
   }
   if (Object.hasOwn(patch, 'timezone') && !isValidTimezone(patch.timezone)) {
     throw new Error(`Invalid timezone "${patch.timezone}". Expected "auto" or an IANA timezone like "Asia/Shanghai".`);
@@ -330,10 +374,62 @@ export function saveConfig(patch, { dir, env = process.env, home = homedir() } =
     if (!Array.isArray(patch.triggers) || !patch.triggers.length || patch.triggers.some(t => typeof t !== 'string' || !t.trim() || t.trim().length > 40)) {
       throw new Error('Invalid triggers list; expected non-empty array of short strings.');
     }
+    if (patch.triggers.some(isReservedTrigger)) {
+      throw new Error('Triggers cannot shadow reserved menu/help commands (#m, #menu, #h, #help).');
+    }
   }
 
   const file = configPath({ dir, env, home });
   const current = normalizeConfig(readStoredRaw(file));
+
+  if (Object.hasOwn(patch, 'thresholds')) {
+    if (!isPlainObj(patch.thresholds)) throw new Error('Invalid thresholds object.');
+    const th = { ...current.thresholds, ...patch.thresholds };
+    checkNum('thresholds.contextWarn', th.contextWarn, 1, 99);
+    checkNum('thresholds.contextDanger', th.contextDanger, 2, 100);
+    if (th.contextWarn >= th.contextDanger) throw new Error('thresholds.contextWarn must be < thresholds.contextDanger.');
+    checkNum('thresholds.quotaWarn', th.quotaWarn, 1, 99);
+    checkNum('thresholds.quotaGood', th.quotaGood, 2, 100);
+    if (th.quotaWarn >= th.quotaGood) throw new Error('thresholds.quotaWarn must be < thresholds.quotaGood.');
+  }
+
+  if (Object.hasOwn(patch, 'barWidths')) {
+    if (!isPlainObj(patch.barWidths)) throw new Error('Invalid barWidths object.');
+    const bw = { ...current.barWidths, ...patch.barWidths };
+    checkInt('barWidths.context', bw.context, 2, 24);
+    checkInt('barWidths.quota', bw.quota, 2, 20);
+    checkInt('barWidths.model', bw.model, 4, 24);
+  }
+
+  if (Object.hasOwn(patch, 'limits')) {
+    if (!isPlainObj(patch.limits)) throw new Error('Invalid limits object.');
+    const lm = { ...current.limits, ...patch.limits };
+    checkInt('limits.maxTranscriptMb', lm.maxTranscriptMb, 1, 256);
+    checkInt('limits.maxTranscriptFiles', lm.maxTranscriptFiles, 10, 2000);
+    checkInt('limits.maxSubagentDepth', lm.maxSubagentDepth, 1, 12);
+    checkInt('limits.maxSubagentDescendants', lm.maxSubagentDescendants, 1, 256);
+    checkInt('limits.reportDays', lm.reportDays, 3, 60);
+    checkInt('limits.topModels', lm.topModels, 1, 20);
+    checkInt('limits.watchIntervalMs', lm.watchIntervalMs, 500, 60000);
+  }
+
+  if (Object.hasOwn(patch, 'update')) {
+    if (!isPlainObj(patch.update)) throw new Error('Invalid update object.');
+    const up = patch.update;
+    for (const key of ['forkRepo', 'upstreamRepo']) {
+      if (Object.hasOwn(up, key)) {
+        if (typeof up[key] !== 'string' || (up[key].trim() && !REPO_RE.test(up[key].trim()))) {
+          throw new Error(`Invalid update.${key}; expected "owner/repo" or empty string.`);
+        }
+      }
+    }
+    if (Object.hasOwn(up, 'forkBranch')) {
+      if (typeof up.forkBranch !== 'string' || (up.forkBranch.trim() && (!BRANCH_RE.test(up.forkBranch.trim()) || up.forkBranch.trim().startsWith('-')))) {
+        throw new Error('Invalid update.forkBranch.');
+      }
+    }
+  }
+
   const merged = normalizeConfig({
     ...current,
     ...patch,
