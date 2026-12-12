@@ -21,6 +21,9 @@ import {
   resolveHookColor,
   isValidTimezone,
   isValidColorSpec,
+  saveViewportWidth,
+  detectViewportWidth,
+  viewportPath,
 } from '../config.mjs';
 import { parseMenuCommand, isHelpTrigger } from '../common.mjs';
 import { dayKey, mmddKey, hourOf } from '../ledger.mjs';
@@ -31,6 +34,8 @@ import { renderReport } from '../report.mjs';
 
 const strip = text => text.replace(/\x1b\[[\d;]*m/g, '');
 const hookScript = new URL('../hook.mjs', import.meta.url).pathname;
+const statuslineScript = new URL('../statusline.mjs', import.meta.url).pathname;
+const menuScript = new URL('../menu.mjs', import.meta.url).pathname;
 
 test('config.mjs loads defaults, validates patches, handles corrupted JSON, and honors env overrides', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pulse-cfg-'));
@@ -378,6 +383,172 @@ test('hook.mjs handles #help/#h and unified #m/#menu switching cleanly', () => {
     assert.equal(resetCfg.theme, 'tokyo');
     assert.equal(resetCfg.barStyle, 'smooth');
     assert.equal(resetCfg.reportStyle, 'card');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('full-resolution sweep keeps every line within width across 32..200 cols in report and hooks', () => {
+  const richReport = {
+    now: Date.parse('2026-12-12T12:00:00Z'),
+    isCurrent: true,
+    hasData: true,
+    source: 'transcript',
+    timeZone: 'Asia/Shanghai',
+    reportDays: 14,
+    conversation: {
+      model: 'Orchestrator (Neon Ultra Long Model Name)',
+      totals: { input: 4700000, output: 297400, cost: 17.95, estimated: true },
+      context: { usedPercentage: 76.4, capacity: 1000000 },
+      genMs: 4500000,
+      observed: { cacheRead: 47000000, cacheBase: 51700000 },
+      requestRate: 98.1,
+      session: { cacheRate: 90.9, tps: 63 },
+      turn: { input: 160000, output: 78100, cacheRate: 89, tps: 145, elapsed: 576000, cost: 3.15, costEstimated: true, requests: 1 },
+      lastTurn: null,
+      partial: false,
+    },
+    conversationAnalysis: {
+      compactions: 2,
+      composition: { userPct: 12, assistantPct: 28, toolPct: 48, systemPct: 12, totalChars: 12000 },
+      subagents: { count: 6, uncached: 445700, output: 113000, total: 3700000, cost: 1.75 },
+    },
+    ranges: {
+      today: { input: 100000, output: 50000, total: 82300000, cacheRead: 75000000, cacheBase: 82000000, cost: 0, estCost: 27.77, conversations: 17, models: {} },
+      week: { input: 200000, output: 100000, total: 213300000, cacheRead: 194000000, cacheBase: 213000000, cost: 0, estCost: 84.87, conversations: 20, models: {} },
+      fortnight: { input: 300000, output: 150000, total: 221700000, cacheRead: 201000000, cacheBase: 221000000, cost: 0, estCost: 89.12, conversations: 20, models: {} },
+      month: { input: 400000, output: 200000, total: 299600000, cacheRead: 240000000, cacheBase: 299000000, cost: 0, estCost: 156, conversations: 30, models: {} },
+    },
+    daily: Array.from({ length: 14 }, (_, i) => (i + 1) * 5000000),
+    hourly: Array.from({ length: 24 }, (_, i) => (i % 6 + 1) * 4000000),
+    mergedModels: [
+      {
+        name: 'Gemini 4 Neon',
+        tokens: 141500000,
+        cacheRate: 93,
+        cost: 60.72,
+        share: 66,
+        tiers: [{ tier: 'High', share: 68 }, { tier: 'Medium', share: 27 }, { tier: 'XHigh', share: 5 }],
+      },
+      {
+        name: 'Gemini 4 Hydrogen',
+        tokens: 71900000,
+        cacheRate: 86,
+        cost: 24.15,
+        share: 34,
+        tiers: [{ tier: 'High', share: 100 }],
+      },
+    ],
+    routing: {
+      totalCalls: 214,
+      models: [
+        { model: 'gemini-4-hydrogen-high', calls: 105 },
+        { model: 'gemini-4-neon-high', calls: 59 },
+      ],
+      runs: [
+        { model: 'gemini-4-neon-high', count: 4 },
+        { model: 'gemini-4-hydrogen-high', count: 12 },
+        { model: 'gemini-4-neon-high', count: 10 },
+        { model: 'gemini-4-hydrogen-high', count: 19 },
+      ],
+    },
+    quotaModel: 'gemini-4-neon-high',
+    quotas: {
+      savedAt: Date.parse('2026-12-12T11:59:00Z'),
+      items: [
+        { id: '3p-5h', bucketId: '3p-5h', remaining: 100, resetTime: Date.parse('2026-12-12T16:00:00Z'), disabled: false },
+        { id: 'gemini-5h', bucketId: 'gemini-5h', remaining: 10, resetTime: Date.parse('2026-12-12T13:20:00Z'), disabled: false },
+        { id: 'gemini-weekly', bucketId: 'gemini-weekly', remaining: 26.8, resetTime: Date.parse('2026-12-16T03:00:00Z'), disabled: false },
+      ],
+    },
+    quotaPace: {
+      'gemini-5h': { status: 'early', exhaustInSeconds: 1500, estimatedFullTokens: 88700000, estimatedFullUsd: 29.67 },
+      'gemini-weekly': { status: 'early', exhaustInSeconds: 104400, estimatedFullTokens: 291400000, estimatedFullUsd: 116 },
+    },
+  };
+
+  for (const width of [32, 36, 40, 44, 48, 52, 60, 72, 80, 120, 200]) {
+    for (const language of ['zh-CN', 'en']) {
+      for (const reportStyle of ['card', 'plain']) {
+        const rendered = renderReport(richReport, {
+          language,
+          color: true,
+          theme: 'tokyo',
+          barStyle: 'smooth',
+          reportStyle,
+          width,
+        });
+        for (const line of rendered.split('\n')) {
+          assert.ok(
+            displayWidth(strip(line)) <= width,
+            `overflow at width=${width} lang=${language} style=${reportStyle}: "${strip(line)}" (w=${displayWidth(strip(line))})`
+          );
+        }
+      }
+    }
+  }
+
+  // Hook sweep (#m and #h) respecting AG_PULSE_CLI_WIDTH with 4-col chrome margin
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-sweep-'));
+  try {
+    for (const rawWidth of [32, 40, 48, 60, 80, 120]) {
+      const env = { ...process.env, TERM: 'xterm-256color', AG_PULSE_CLI_DATA: dir, AG_PULSE_CLI_WIDTH: String(rawWidth) };
+      delete env.NO_COLOR;
+      for (const cmd of ['#m', '#h']) {
+        const out = JSON.parse(spawnSync(process.execPath, [hookScript], {
+          input: JSON.stringify({ conversationId: 'conv-sweep', lastUserInput: cmd }),
+          encoding: 'utf8',
+          env,
+        }).stdout);
+        const text = out.injectSteps?.[0]?.errorMessage?.userMessage || '';
+        const usableLimit = Math.max(24, rawWidth - 4);
+        for (const line of text.split('\n')) {
+          assert.ok(
+            displayWidth(strip(line)) <= usableLimit,
+            `hook ${cmd} overflow at rawWidth=${rawWidth} (limit=${usableLimit}): "${strip(line)}"`
+          );
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('viewport width syncs from statusline without polluting preview, and menu.mjs --print renders cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-vp-'));
+  try {
+    const cleanEnv = { ...process.env, AG_PULSE_CLI_DATA: dir };
+    delete cleanEnv.AG_PULSE_CLI_WIDTH;
+    delete cleanEnv.COLUMNS;
+
+    // Preview does not write viewport.json
+    const prev = spawnSync(process.execPath, [statuslineScript, '--preview', '--no-color'], {
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+    assert.equal(prev.status, 0);
+    assert.equal(detectViewportWidth({ dir, env: cleanEnv, stream: { isTTY: false }, fallback: 48 }), 48);
+
+    // Real statusline payload saves terminal_width
+    const live = spawnSync(process.execPath, [statuslineScript, '--no-color'], {
+      input: JSON.stringify({ conversation_id: 'vp-conv', terminal_width: 42, model: { id: 'gemini-3-flash' } }),
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+    assert.equal(live.status, 0);
+    assert.equal(detectViewportWidth({ dir, env: cleanEnv, stream: { isTTY: false }, chromeMargin: 4 }), 38);
+    assert.equal(saveViewportWidth(42, { dir }), false); // unchanged -> skipped
+    assert.ok(viewportPath({ dir }).endsWith('viewport.json'));
+
+    // menu.mjs --print runs cleanly without a TTY
+    const menuSnap = spawnSync(process.execPath, [menuScript, '--print', '--no-color'], {
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+    assert.equal(menuSnap.status, 0, menuSnap.stderr);
+    assert.match(menuSnap.stdout, /tokyo/);
+    assert.match(menuSnap.stdout, /smooth/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -65,6 +65,35 @@ export function configPath({ dir, env = process.env, home = homedir() } = {}) {
   return join(dir || defaultDataDir({ env, home }), 'config.json');
 }
 
+export function viewportPath({ dir, env = process.env, home = homedir() } = {}) {
+  return join(dir || defaultDataDir({ env, home }), 'viewport.json');
+}
+
+export function saveViewportWidth(width, { dir, env = process.env, home = homedir() } = {}) {
+  if (!Number.isInteger(width) || width < 20 || width > 500) return false;
+  const file = viewportPath({ dir, env, home });
+  const existing = readStoredRaw(file);
+  if (existing.width === width) return false;
+  writeAtomic(file, { width, updatedAt: Date.now() });
+  return true;
+}
+
+export function detectViewportWidth({ payload = null, dir, env = process.env, home = homedir(), stream = process.stdout, chromeMargin = 0, fallback = 48 } = {}) {
+  const validWidth = value => {
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 20 && n <= 500 ? n : null;
+  };
+  let detected = validWidth(env.AG_PULSE_CLI_WIDTH)
+    ?? validWidth(payload?.terminal_width)
+    ?? (stream?.isTTY ? validWidth(stream.columns) : null)
+    ?? validWidth(env.COLUMNS);
+  if (detected === null) {
+    detected = validWidth(readStoredRaw(viewportPath({ dir, env, home })).width);
+  }
+  const base = detected ?? fallback;
+  return Math.max(24, Math.min(200, base - Math.max(0, chromeMargin)));
+}
+
 export function isValidTimezone(tz) {
   if (tz === 'auto') return true;
   if (typeof tz !== 'string' || !tz.trim() || tz.length > 64) return false;

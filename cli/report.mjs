@@ -7,8 +7,19 @@ import { conversationKey, compact, percentage, money, duration, countdown, cache
 import { displayWidth, truncate, groupQuotas, quotaCode, contextCode } from './render.mjs';
 import { savedLanguage, TRIGGERS, toAscii, asciiGlyphs } from './common.mjs';
 import { inspectConversationTranscript, analyzeQuotaPace, mergeModelStats } from './analytics.mjs';
-import { loadConfig } from './config.mjs';
-import { THEMES, getTheme, renderBarStrings, renderSegmentedBar, renderHeatSparkline, renderRailCard } from './theme.mjs';
+import { loadConfig, detectViewportWidth } from './config.mjs';
+import {
+  THEMES,
+  getTheme,
+  renderBarStrings,
+  renderSegmentedBar,
+  renderHeatSparkline,
+  renderRailCard,
+  stripAnsi,
+  textDisplayWidth,
+  truncateAnsi,
+  wrapAnsiLine,
+} from './theme.mjs';
 
 let _pricing = null;
 function getPricing() {
@@ -341,21 +352,30 @@ export function renderReport(report, {
   barWidths = { context: 8, quota: 5, model: 10 },
   triggers = TRIGGERS,
   timeZone = report.timeZone || 'auto',
-  width = 58,
+  width = null,
 } = {}) {
   const daysCount = report.reportDays || (Array.isArray(report.daily) && report.daily.length) || 14;
   const w = makeWords(triggers, daysCount)[language] || makeWords(triggers, daysCount).en;
   const t = typeof theme === 'string' ? getTheme(theme) : (theme || THEMES.default);
   const isDefaultTheme = t.name === 'default';
   const isCard = reportStyle === 'card';
+  const hasExplicitWidth = Number.isInteger(width) && width > 0;
+  const targetWidth = hasExplicitWidth ? Math.max(24, Math.min(200, width)) : (isCard ? 58 : 80);
+  const cardWidth = Math.max(24, Math.min(84, targetWidth));
+  const innerW = isCard ? cardWidth - 2 : targetWidth;
+  const constrainPlain = !isCard && hasExplicitWidth;
+  const narrow = (isCard || hasExplicitWidth) && innerW < 52;
+  const ultraNarrow = (isCard || hasExplicitWidth) && innerW < 38;
+  const lblW = ultraNarrow ? 6 : narrow ? 8 : 10;
+
   const baseText = isDefaultTheme ? 39 : t.text;
   const c = (text, code = baseText, bold = false) => color ? `\x1b[${bold ? '1;' : ''}${code}m${text}\x1b[0m` : text;
   const dim = text => {
     if (!color) return text;
     return isDefaultTheme ? `\x1b[2m${text}\x1b[0m` : `\x1b[${t.muted}m${text}\x1b[0m`;
   };
-  const pad = (text, targetW) => text + ' '.repeat(Math.max(0, targetW - displayWidth(text.replace(/\x1b\[[\d;]*m/g, ''))));
-  const row = (label, value) => `${isCard ? '' : '  '}${pad(label, 10)}${value}`;
+  const pad = (text, targetW) => text + ' '.repeat(Math.max(0, targetW - textDisplayWidth(text)));
+  const row = (label, value) => `${isCard ? '' : '  '}${pad(label, lblW)}${value}`;
   const ago = time => {
     const minutes = Math.floor((report.now - time) / 60000);
     return minutes < 1 ? w.now : minutes < 60 ? w.minutes(minutes) : minutes < 1440 ? w.hours(Math.floor(minutes / 60)) : w.days(Math.floor(minutes / 1440));
@@ -374,26 +394,34 @@ export function renderReport(report, {
 
   const out = [];
   if (isCard) {
-    out.push(c(`${ascii ? '* ' : '◈ '}Antigrative Dashboard · ${w.title}`, t.primary, true));
+    out.push(truncateAnsi(c(`${ascii ? '* ' : '◈ '}Antigrative Dashboard · ${w.title}`, t.primary, true), cardWidth, { ascii }));
   } else {
-    out.push(c(`Antigrative Dashboard · ${w.title}`, t.primary, true), dim('─'.repeat(44)));
+    const hdr = c(`Antigrative Dashboard · ${w.title}`, t.primary, true);
+    out.push(constrainPlain ? truncateAnsi(hdr, targetWidth, { ascii }) : hdr);
+    out.push(dim('─'.repeat(constrainPlain ? Math.min(44, targetWidth) : 44)));
   }
 
   const pushSection = (title, subtitle, bodyLines) => {
     if (!bodyLines.length) return;
     if (isCard) {
-      out.push(...renderRailCard(title, subtitle, bodyLines, { width, theme: t, color, ascii }));
+      out.push(...renderRailCard(title, subtitle, bodyLines, { width: cardWidth, theme: t, color, ascii }));
     } else {
-      out.push(c(title, baseText, true) + (subtitle ? dim(subtitle) : ''));
-      out.push(...bodyLines);
+      const heading = c(title, baseText, true) + (subtitle ? dim(subtitle) : '');
+      out.push(constrainPlain ? truncateAnsi(heading, targetWidth, { ascii }) : heading);
+      for (const line of bodyLines) {
+        if (constrainPlain) out.push(...wrapAnsiLine(line, targetWidth, { continuationIndent: '  ' }));
+        else out.push(line);
+      }
     }
   };
 
   const conversation = report.conversation;
   if (!report.hasData) {
-    out.push(isCard ? `  ${w.none}` : w.none);
+    const line = isCard ? `  ${w.none}` : w.none;
+    out.push(...(isCard || constrainPlain ? wrapAnsiLine(line, targetWidth, { continuationIndent: '  ' }) : [line]));
   } else if (!conversation) {
-    out.push(isCard ? `  ${w.missing}` : w.missing);
+    const line = isCard ? `  ${w.missing}` : w.missing;
+    out.push(...(isCard || constrainPlain ? wrapAnsiLine(line, targetWidth, { continuationIndent: '  ' }) : [line]));
   } else {
     const convLines = [];
     const totals = conversation.totals || {};
@@ -424,25 +452,32 @@ export function renderReport(report, {
     const context = conversation.context || {};
     if (context.usedPercentage !== null && context.usedPercentage !== undefined) {
       const ctxColor = contextCode(context.usedPercentage, thresholds, t);
-      const ctxBar = isCard ? ` ${paintBar(context.usedPercentage, barWidths?.context ?? 8, ctxColor)}` : '';
+      const ctxBarW = ultraNarrow ? 5 : (barWidths?.context ?? 8);
+      const ctxBar = isCard ? ` ${paintBar(context.usedPercentage, ctxBarW, ctxColor)}` : '';
       const compCount = report.conversationAnalysis?.compactions || 0;
       const compBadge = compCount > 0 ? dim(` · ${ascii ? '[C]' : '🗜'} ${w.compactions(compCount)}`) : '';
       convLines.push(row(w.context, `${c(percentage(context.usedPercentage), isCard ? ctxColor : baseText, isCard)}${ctxBar}${context.capacity ? dim(` · ${w.capacity} ${compact(context.capacity)}`) : ''}${compBadge}`));
     }
     const comp = report.conversationAnalysis?.composition;
     if (comp) {
+      const segW = ultraNarrow ? 10 : 14;
       const segBar = isCard
         ? renderSegmentedBar([
             { pct: comp.userPct, code: t.compUser, asciiChar: 'U' },
             { pct: comp.assistantPct, code: t.compAssistant, asciiChar: 'R' },
             { pct: comp.toolPct, code: t.compTool, asciiChar: 'T' },
             { pct: comp.systemPct, code: t.compSystem, asciiChar: 'S' },
-          ], 14, { color, ascii }) + ' '
+          ], segW, { color, ascii })
         : '';
       const compText = isCard
         ? `${c(`${w.user} ${percentage(comp.userPct, 0)}`, t.compUser)} · ${c(`${w.assistant} ${percentage(comp.assistantPct, 0)}`, t.compAssistant)} · ${c(`${w.tool} ${percentage(comp.toolPct, 0)}`, t.compTool)} · ${c(`${w.system} ${percentage(comp.systemPct, 0)}`, t.compSystem)}`
         : `${w.user} ${percentage(comp.userPct, 0)} · ${w.assistant} ${percentage(comp.assistantPct, 0)} · ${w.tool} ${percentage(comp.toolPct, 0)} · ${w.system} ${percentage(comp.systemPct, 0)}`;
-      convLines.push(row(w.composition, `${segBar}${compText}`));
+      if (isCard && narrow) {
+        convLines.push(row(w.composition, segBar));
+        convLines.push(`${' '.repeat(lblW)}${compText}`);
+      } else {
+        convLines.push(row(w.composition, `${segBar ? segBar + ' ' : ''}${compText}`));
+      }
     }
     const subs = report.conversationAnalysis?.subagents;
     if (subs?.count > 0) {
@@ -460,36 +495,76 @@ export function renderReport(report, {
   if (report.hasData) {
     const localLines = [];
     const lead = isCard ? '' : '  ';
-    localLines.push(dim(`${lead}${pad('', 10)}${pad(w.tokens, 9)}${pad(w.cache, 8)}${pad(w.cost, 10)}${w.conversations}`));
+    const cLbl = ultraNarrow ? 6 : narrow ? 8 : 10;
+    const cTok = ultraNarrow ? 7 : narrow ? 8 : 9;
+    const cCache = ultraNarrow ? 5 : narrow ? 6 : 8;
+    const cCost = ultraNarrow ? 7 : narrow ? 8 : 10;
+    const shortRangeLabel = (key, full) => {
+      if (!ultraNarrow) return full;
+      if (language === 'zh-CN' || language === 'zh-TW') {
+        return { today: '今天', week: '7天', fortnight: `${daysCount}天`, month: '30天' }[key] || full;
+      }
+      return { today: 'Today', week: '7d', fortnight: `${daysCount}d`, month: '30d' }[key] || full;
+    };
+    const tokHdr = ultraNarrow ? 'Tok' : w.tokens;
+    const cacheHdr = ultraNarrow ? (language === 'en' ? 'Hit' : w.cache) : w.cache;
+    const convHdr = ultraNarrow ? (language === 'en' ? '#' : w.conversations) : w.conversations;
+    localLines.push(dim(`${lead}${pad('', cLbl)}${pad(tokHdr, cTok)}${pad(cacheHdr, cCache)}${pad(w.cost, cCost)}${convHdr}`));
     for (const [key, label] of [['today', w.today], ['week', w.week], ['fortnight', w.fortnight], ['month', w.month]]) {
       const range = report.ranges[key];
       const hit = range.cacheBase > 0 ? range.cacheRead / range.cacheBase * 100 : null;
       const tok = range.total ?? (range.input + range.output);
       const costLabel = range.cost ? money(range.cost) : range.estCost > 0 ? c(money(range.estCost, true), t.cost) : '--';
-      localLines.push(`${lead}${pad(label, 10)}${pad(c(compact(tok), baseText, true), 9)}${pad(c(percentage(hit, 0), t.cache), 8)}${pad(costLabel, 10)}${range.conversations}`);
+      localLines.push(`${lead}${pad(shortRangeLabel(key, label), cLbl)}${pad(c(compact(tok), baseText, true), cTok)}${pad(c(percentage(hit, 0), t.cache), cCache)}${pad(costLabel, cCost)}${range.conversations}`);
     }
     const peak = Math.max(0, ...report.daily);
     const span = Math.max(1, report.daily.length - 1);
-    const meta = peak > 0 ? dim(`  ${mmddKey(report.now - span * DAY, timeZone)}${ascii ? '-' : '–'}${mmddKey(report.now, timeZone)} · ${w.peak} ${compact(peak)}`) : '';
+    const metaPlain = peak > 0 ? `${mmddKey(report.now - span * DAY, timeZone)}${ascii ? '-' : '–'}${mmddKey(report.now, timeZone)} · ${w.peak} ${compact(peak)}` : '';
+    const meta = metaPlain ? dim(`  ${metaPlain}`) : '';
     const dailySpark = isCard
       ? renderHeatSparkline(report.daily, { theme: t, color, ascii, sqrt: true })
       : c(sparkline(report.daily, ascii, { sqrt: true }), t.accent);
-    localLines.push(`${lead}${pad(w.trend, 10)}${dailySpark}${meta}`);
+    const trendLead = `${lead}${pad(w.trend, lblW)}${dailySpark}`;
+    if (narrow && meta && textDisplayWidth(trendLead + meta) > innerW) {
+      localLines.push(trendLead);
+      localLines.push(dim(`${lead}  ${metaPlain}`));
+    } else {
+      localLines.push(`${trendLead}${meta}`);
+    }
     if (report.hourly?.some(v => v > 0)) {
       const hourlySpark = isCard
         ? renderHeatSparkline(report.hourly, { theme: t, color, ascii, sqrt: true })
         : c(sparkline(report.hourly, ascii, { sqrt: true }), t.accent);
-      localLines.push(`${lead}${pad(w.hourly, 10)}${hourlySpark}${dim(`  00${ascii ? '-' : '–'}23`)}`);
+      const hrRange = dim(`  00${ascii ? '-' : '–'}23`);
+      const hrFull = `${lead}${pad(w.hourly, lblW)}${hourlySpark}${hrRange}`;
+      if (textDisplayWidth(hrFull) <= innerW || (!isCard && !hasExplicitWidth)) {
+        localLines.push(hrFull);
+      } else {
+        const hrCompact = `${lead}${pad(ultraNarrow ? '24h' : w.hourly, ultraNarrow ? 4 : lblW)}${hourlySpark}`;
+        if (textDisplayWidth(hrCompact) <= innerW) {
+          localLines.push(hrCompact);
+        } else {
+          localLines.push(dim(`${lead}${w.hourly} (00${ascii ? '-' : '–'}23)`));
+          localLines.push(`${lead}  ${hourlySpark}`);
+        }
+      }
     }
     if (!isCard) out.push('');
     pushSection(w.local, ` · ${report.source === 'transcript' ? w.localTranscriptNote : w.localNote}`, localLines);
 
-    const modelBarW = barWidths?.model ?? 10;
+    const modelBarW = ultraNarrow ? 5 : narrow ? 6 : (barWidths?.model ?? 10);
     if (report.mergedModels?.length) {
-      const modelLines = [dim(`${lead}${pad('', 23)}${pad(w.tokens, 8)}${pad(w.cache, 7)}${w.cost}`)];
+      const modelLines = narrow ? [] : [dim(`${lead}${pad('', 23)}${pad(w.tokens, 8)}${pad(w.cache, 7)}${w.cost}`)];
       for (const m of report.mergedModels) {
         const costLabel = m.cost > 0 ? c(money(m.cost, true), t.cost) : '--';
-        modelLines.push(`${lead}${pad(truncate(m.name, 22), 23)}${pad(c(compact(m.tokens), baseText, true), 8)}${pad(c(percentage(m.cacheRate, 0), t.cache), 7)}${pad(costLabel, 9)}${paintBar(m.share, modelBarW, t.accent)} ${percentage(m.share, 0)}`);
+        if (narrow) {
+          const shareStr = percentage(m.share, 0);
+          const nameMax = Math.max(10, innerW - textDisplayWidth(shareStr) - 3);
+          modelLines.push(`${lead}${pad(truncate(m.name, nameMax), nameMax + 1)}${shareStr}`);
+          modelLines.push(`${lead}  ${c(compact(m.tokens), baseText, true)} · ${c(percentage(m.cacheRate, 0), t.cache)} · ${costLabel} ${paintBar(m.share, modelBarW, t.accent)}`);
+        } else {
+          modelLines.push(`${lead}${pad(truncate(m.name, 22), 23)}${pad(c(compact(m.tokens), baseText, true), 8)}${pad(c(percentage(m.cacheRate, 0), t.cache), 7)}${pad(costLabel, 9)}${paintBar(m.share, modelBarW, t.accent)} ${percentage(m.share, 0)}`);
+        }
         if (m.tiers.length > 1) {
           modelLines.push(dim(`${lead}  ${m.tiers.slice(0, 4).map(tier => `${tier.tier} ${percentage(tier.share, 0)}`).join(' · ')}`));
         }
@@ -503,7 +578,14 @@ export function renderReport(report, {
         const modelLines = [];
         for (const [model, value] of models) {
           const share = value / all * 100;
-          modelLines.push(`${lead}${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
+          if (narrow) {
+            const shareStr = percentage(share, 0);
+            const nameMax = Math.max(10, innerW - textDisplayWidth(shareStr) - 3);
+            modelLines.push(`${lead}${pad(truncate(model, nameMax), nameMax + 1)}${shareStr}`);
+            modelLines.push(`${lead}  ${compact(value)} ${paintBar(share, modelBarW, t.accent)}`);
+          } else {
+            modelLines.push(`${lead}${pad(truncate(model, 26), 27)}${pad(compact(value), 7)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
+          }
         }
         if (!isCard) out.push('');
         pushSection(w.models, '', modelLines);
@@ -513,24 +595,33 @@ export function renderReport(report, {
 
   if (report.routing?.totalCalls) {
     const r = report.routing;
-    const modelBarW = barWidths?.model ?? 10;
+    const modelBarW = ultraNarrow ? 5 : narrow ? 6 : (barWidths?.model ?? 10);
     const lead = isCard ? '' : '  ';
     const routeLines = [];
     for (const item of r.models) {
       const share = item.calls / r.totalCalls * 100;
-      routeLines.push(`${lead}${pad(truncate(item.model, 26), 27)}${pad(`${item.calls}${w.callUnit}`, 6)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
+      if (narrow) {
+        const right = `${item.calls}${w.callUnit} ${percentage(share, 0)}`;
+        const nameMax = Math.max(10, innerW - textDisplayWidth(right) - 2);
+        routeLines.push(`${lead}${pad(truncate(item.model, nameMax), nameMax + 1)}${right}`);
+        routeLines.push(`${lead}  ${paintBar(share, modelBarW, t.accent)}`);
+      } else {
+        routeLines.push(`${lead}${pad(truncate(item.model, 26), 27)}${pad(`${item.calls}${w.callUnit}`, 6)}${paintBar(share, modelBarW, t.accent)} ${percentage(share, 0)}`);
+      }
     }
     const maxRuns = 6;
     const shown = r.runs.length > maxRuns ? r.runs.slice(-maxRuns) : r.runs;
     const arrow = ascii ? ' -> ' : ' → ';
     const tokens = shown.map(step => `${step.model} ×${step.count}`);
     const prefix = r.runs.length > maxRuns ? '…' + arrow : '';
-    let cur = `${lead}${pad(w.path, 6)}${prefix}`;
+    const trajLimit = isCard || hasExplicitWidth ? Math.max(20, innerW - 1) : 64;
+    const pathPad = ultraNarrow ? 5 : 6;
+    let cur = `${lead}${pad(w.path, pathPad)}${prefix}`;
     for (const [idx, tok] of tokens.entries()) {
       const piece = (idx ? arrow : '') + tok;
-      if (idx && displayWidth(cur + piece) > 64) {
+      if (idx && textDisplayWidth(cur + piece) > trajLimit) {
         routeLines.push(dim(cur));
-        cur = `${lead}      ${arrow.trimStart()}${tok}`;
+        cur = `${lead}${' '.repeat(pathPad)}${arrow.trimStart()}${tok}`;
       } else cur += piece;
     }
     routeLines.push(dim(cur));
@@ -549,7 +640,7 @@ export function renderReport(report, {
       return h > 0 ? ` ~${d}d${h}h` : ` ~${d}d`;
     };
     const lead = isCard ? '' : '  ';
-    const quotaBarW = barWidths?.quota ?? 5;
+    const quotaBarW = ultraNarrow ? 4 : (barWidths?.quota ?? 5);
     const warnThreshold = thresholds?.quotaWarn ?? 30;
     const quotaLines = [];
     for (const group of groupQuotas(report.quotas.items.map(item => ({ ...item, resetInSeconds: null })), report.quotaModel, w.weekWindow, t).slice(0, 4)) {
@@ -569,21 +660,36 @@ export function renderReport(report, {
         const qBar = isCard && !quota.disabled && quota.remaining !== null ? ` ${paintBar(quota.remaining, quotaBarW, code)}` : '';
         return `${quota.window ? quota.window + ' ' : ''}${c(value, code, true)}${!quota.disabled && quota.remaining !== null && quota.remaining < warnThreshold ? c(' !', code, true) : ''}${qBar}${reset ? dim(` ↻${reset}`) : ''}${badge}`;
       });
-      quotaLines.push(`${lead}${pad(c(group.name, group.code, true), 12)}${windows.join(dim(' · '))}`);
-      if (fullItems.length) quotaLines.push(dim(`${lead}  ${fullItems.join(' · ')}`));
+      if (narrow) {
+        quotaLines.push(`${lead}${c(group.name, group.code, true)}`);
+        for (const winStr of windows) quotaLines.push(`${lead}  ${winStr}`);
+        for (const estStr of fullItems) quotaLines.push(dim(`${lead}  ${estStr}`));
+      } else {
+        quotaLines.push(`${lead}${pad(c(group.name, group.code, true), 12)}${windows.join(dim(' · '))}`);
+        if (fullItems.length) quotaLines.push(dim(`${lead}  ${fullItems.join(' · ')}`));
+      }
     }
     if (!isCard) out.push('');
     pushSection(w.quota, ` · ${ago(report.quotas.savedAt)}`, quotaLines);
   }
 
   if (!isCard) out.push('');
-  out.push(dim(w.footer));
+  if (isCard || constrainPlain) {
+    for (const fLine of wrapAnsiLine(dim(w.footer), targetWidth, { continuationIndent: '' })) {
+      out.push(fLine);
+    }
+  } else {
+    out.push(dim(w.footer));
+  }
   const text = out.join('\n');
   return ascii ? toAscii(text) : text;
 }
 
-export async function usageText({ conversationId = null, transcriptPath = null, brainDir = null, language = null, color = false, now = Date.now(), dir = dataDir(), ascii = asciiGlyphs(), config = null } = {}) {
+export async function usageText({ conversationId = null, transcriptPath = null, brainDir = null, language = null, color = false, now = Date.now(), dir = dataDir(), ascii = asciiGlyphs(), config = null, width = null, chromeMargin = 0 } = {}) {
   const cfg = config || loadConfig({ dir });
+  const resolvedWidth = Number.isInteger(width) && width > 0
+    ? width
+    : detectViewportWidth({ dir, chromeMargin, fallback: 58 });
   const maxBytes = (cfg.limits?.maxTranscriptMb ?? 16) * 1024 * 1024;
   const records = loadAll(dir, { since: now - 31 * DAY });
   const key = conversationKey(conversationId);
@@ -630,5 +736,6 @@ export async function usageText({ conversationId = null, transcriptPath = null, 
     barWidths: cfg.barWidths,
     triggers: cfg.triggers,
     timeZone: cfg.timezone,
+    width: resolvedWidth,
   });
 }

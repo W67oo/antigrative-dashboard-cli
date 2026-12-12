@@ -22,10 +22,11 @@
    - **近 14 天趋势与单会话模型路由**：扫描近期 `transcript.jsonl`（默认最多 200 个，含 Claude `cache_creation_tokens` 计费），补充 `近 14 天` 汇总行、平方根缩放 `14日趋势`（含起止日期与峰值），以及当前会话调用次数分布与压缩切换轨迹。
 3. **单文件离线 HTML 用量看板（`cli/html-report.mjs`、`manage.py usage-cli --html`）**：
    - 零依赖生成适配手机与桌面的深色单文件 HTML 报告，包含 KPI 概览卡片、14 天/24 小时柱状图、合并模型表、额度预测卡、上下文构成条与路由轨迹，并联动当前 CLI 主题配色。
-4. **终端视觉美化引擎与全配置解耦（`cli/theme.mjs`、`cli/config.mjs`）**：
+4. **终端视觉美化引擎、全分辨率自适应排版与交互选单（`cli/theme.mjs`、`cli/config.mjs`、`cli/menu.mjs`）**：
    - **5 套真彩/经典主题**：`tokyo`（默认，Tokyo Night 24-bit TrueColor）、`catppuccin`、`emerald`、`mono`、`default`（经典 16 色）。
    - **4 种进度条样式**：`smooth`（默认，1/8 细粒度平滑块 `█▉▊▋▌▍▎▏░`）、`block`（`█░`）、`pill`（`▰▱`）、`dots`（`●○`）。
-   - **左锚定圆角卡片排版**：`card`（默认，`╭─ / │ / ╰─`）与 `plain`（简洁模式）；不闭合右边界以防 Android / Termux CJK 字符宽窄混排错位，`AG_PULSE_CLI_GLYPHS=ascii` 可完整降级为纯 ASCII。
+   - **全分辨率自适应（32–200+ 列）**：`statusline.mjs` 自动把真实终端列宽同步给 Hook（`viewport.json`），`theme.mjs` / `report.mjs` / `hook.mjs` 自动识别窄屏手机与宽屏桌面，在紧凑手机卡片与桌面表格间无缝切换，并提供 ANSI 感知不破框折行。
+   - **交互式方向键选单（`python3 manage.py menu-cli`）**：在独立终端中使用 `↑/↓/←/→` 或 `1–5` 直观浏览、实时预览并切换主题、进度条、排版与 Hook 底色。
    - **渐变热力折线与四色构成条**：14 日趋势与 24h 时段根据高度呈现真彩热力渐变，上下文构成在卡片中以四色分段条直观展示。
    - **独立 CLI 配置中心（`<dataDir>/config.json`）**：支持自定义主题、进度条、排版、Hook 文字底色（`auto` 或颜色名/SGR）、统计时区（`auto` 或 `Asia/Shanghai` 等任意 IANA 时区）、触发词、状态栏隐藏模块、告警阈值与扫描限制（不修改桌面端共享 `preferences.json` 的 schema）。
    - **更新源动态解析**：`manage.py update-cli` 从 `AG_PULSE_CLI_*` 环境变量、`config.json`、`git remote` 与 `package.json` 自动推导 fork 与上游地址，无硬编码仓库或分支。
@@ -63,6 +64,9 @@ node cli/statusline.mjs --doctor
 
 # 从 Fork 拉取更新并自动重部署（保留语言 / --details / hook 设置）
 python3 manage.py update-cli --apply
+
+# 打开带实时预览的方向键交互选单（↑/↓/←/→ 直观选择）
+python3 manage.py menu-cli
 
 # 配置语言、缓存口径、主题、进度条、排版、Hook 底色与统计时区
 python3 manage.py config-cli --language zh-CN --cache-mode avg --theme tokyo --bar-style smooth --report-style card

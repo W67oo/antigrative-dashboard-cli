@@ -8,7 +8,7 @@ import { inspectConversationTranscript } from './analytics.mjs';
 import { renderHtmlReport } from './html-report.mjs';
 import { dataDir, loadAll } from './ledger.mjs';
 import { savedLanguage, colorEnabled, asciiGlyphs } from './common.mjs';
-import { loadConfig, isValidTimezone } from './config.mjs';
+import { loadConfig, isValidTimezone, detectViewportWidth } from './config.mjs';
 import { THEME_NAMES, BAR_STYLES, REPORT_STYLES } from './theme.mjs';
 
 const help = `Antigrative Dashboard usage details (Node.js 20+)
@@ -64,6 +64,7 @@ const ascii = opts.ascii || (!opts.unicode && asciiGlyphs());
 const brainDir = process.env.AG_PULSE_CLI_BRAIN || join(homedir(), '.gemini', 'antigravity-cli', 'brain');
 const draw = async () => {
   const latest = latestTranscriptInBrain(brainDir, { maxBytes });
+  const width = detectViewportWidth({ stream: process.stdout, fallback: 76 });
   return usageText({
     conversationId: latest?.id || null,
     transcriptPath: latest?.transcriptPath || null,
@@ -72,6 +73,7 @@ const draw = async () => {
     color,
     ascii,
     config: cfg,
+    width,
   });
 };
 if (opts.help) process.stdout.write(help);

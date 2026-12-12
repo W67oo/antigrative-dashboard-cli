@@ -284,25 +284,151 @@ export function renderHeatSparkline(values, { theme = THEMES.default, color = fa
   }).join('');
 }
 
-const stripAnsi = text => String(text).replace(/\x1b\[[\d;]*m/g, '');
-const textDisplayWidth = text => {
-  let w = 0;
-  for (const ch of Array.from(stripAnsi(text))) {
-    const code = ch.codePointAt(0);
-    if (/^\p{Mark}$/u.test(ch)) continue;
-    if (/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(ch)) { w += 2; continue; }
-    w += code >= 0x1100 && (code <= 0x115f || code === 0x2329 || code === 0x232a ||
-      (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) || (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe10 && code <= 0xfe19) ||
-      (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x20000 && code <= 0x3fffd)) ? 2 : 1;
-  }
-  return w;
+const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const graphemeList = text => segmenter ? [...segmenter.segment(text)].map(item => item.segment) : Array.from(text);
+
+export const stripAnsi = text => String(text ?? '').replace(/\x1b\[[\d;]*m/g, '');
+
+const glyphCellWidth = cluster => {
+  if (!cluster || /^\p{Mark}+$/u.test(cluster)) return 0;
+  if (/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(cluster)) return 2;
+  const code = cluster.codePointAt(0);
+  return code >= 0x1100 && (code <= 0x115f || code === 0x2329 || code === 0x232a ||
+    (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) || (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe10 && code <= 0xfe19) ||
+    (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x20000 && code <= 0x3fffd)) ? 2 : 1;
 };
+
+export const textDisplayWidth = text => graphemeList(stripAnsi(text)).reduce((sum, ch) => sum + glyphCellWidth(ch), 0);
+
+function tokenizeAnsi(text) {
+  const tokens = [];
+  const re = /\x1b\[[\d;]*m/g;
+  let last = 0;
+  for (const m of String(text ?? '').matchAll(re)) {
+    if (m.index > last) {
+      for (const g of graphemeList(text.slice(last, m.index))) {
+        tokens.push({ type: 'char', value: g, width: glyphCellWidth(g) });
+      }
+    }
+    tokens.push({ type: 'ansi', value: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < String(text ?? '').length) {
+    for (const g of graphemeList(String(text).slice(last))) {
+      tokens.push({ type: 'char', value: g, width: glyphCellWidth(g) });
+    }
+  }
+  return tokens;
+}
+
+export function truncateAnsi(text, maxWidth, { ascii = false } = {}) {
+  const limit = Math.max(0, Math.floor(maxWidth));
+  if (limit === 0) return '';
+  if (textDisplayWidth(text) <= limit) return String(text ?? '');
+  const ell = ascii ? '.' : '…';
+  const target = Math.max(0, limit - 1);
+  let out = '';
+  let used = 0;
+  let hasAnsi = false;
+  for (const tok of tokenizeAnsi(text)) {
+    if (tok.type === 'ansi') {
+      hasAnsi = true;
+      out += tok.value;
+      continue;
+    }
+    if (used + tok.width > target) break;
+    out += tok.value;
+    used += tok.width;
+  }
+  return out + (hasAnsi && !out.endsWith('\x1b[0m') ? '\x1b[0m' : '') + ell;
+}
+
+export function wrapAnsiLine(text, maxWidth, { continuationIndent = '  ' } = {}) {
+  const limit = Math.max(4, Math.floor(maxWidth));
+  const raw = String(text ?? '');
+  if (textDisplayWidth(raw) <= limit) return [raw];
+
+  const indent = textDisplayWidth(continuationIndent) < limit - 2 ? continuationIndent : '';
+  const indentW = textDisplayWidth(indent);
+  const tokens = tokenizeAnsi(raw);
+  const lines = [];
+
+  let lineTokens = [];
+  let lineW = 0;
+  let activeSgr = [];
+  let lastBreak = null; // { tokLen, width, sgrSnapshot }
+  let isFirst = true;
+
+  const updateSgr = (arr, code) => {
+    if (code === '\x1b[0m' || code === '\x1b[m') return [];
+    const next = [...arr, code];
+    return next.length > 4 ? next.slice(-4) : next;
+  };
+
+  const emitLine = (sliceTokens, sgrAtEnd) => {
+    let str = sliceTokens.map(t => t.value).join('').replace(/\s+$/, '');
+    if (sgrAtEnd.length && !str.endsWith('\x1b[0m')) str += '\x1b[0m';
+    lines.push(str);
+  };
+
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type === 'ansi') {
+      activeSgr = updateSgr(activeSgr, tok.value);
+      lineTokens.push(tok);
+      i++;
+      continue;
+    }
+
+    if (lineW + tok.width <= limit) {
+      lineTokens.push(tok);
+      lineW += tok.width;
+      if (tok.value === ' ' || tok.value === '·') {
+        lastBreak = { idx: i, tokLen: lineTokens.length, sgr: [...activeSgr] };
+      }
+      i++;
+      continue;
+    }
+
+    // Overflow: prefer breaking at lastBreak if it made meaningful progress beyond indent.
+    const minBreakIdx = isFirst ? 1 : indentW + 2;
+    if (lastBreak && lastBreak.tokLen > minBreakIdx) {
+      const slice = lineTokens.slice(0, lastBreak.tokLen);
+      emitLine(slice, lastBreak.sgr);
+      i = lastBreak.idx + 1;
+      // Skip leading spaces after a soft space break.
+      while (i < tokens.length && tokens[i].type === 'char' && tokens[i].value === ' ') i++;
+      activeSgr = [...lastBreak.sgr];
+    } else if (lineTokens.some(t => t.type === 'char')) {
+      emitLine(lineTokens, activeSgr);
+    } else {
+      // Single cluster wider than limit; force progress.
+      lineTokens.push(tok);
+      emitLine(lineTokens, activeSgr);
+      i++;
+    }
+
+    isFirst = false;
+    lineTokens = [];
+    if (indent) lineTokens.push({ type: 'char', value: indent, width: indentW });
+    if (activeSgr.length) {
+      for (const s of activeSgr) lineTokens.push({ type: 'ansi', value: s });
+    }
+    lineW = indentW;
+    lastBreak = null;
+  }
+
+  if (lineTokens.length) emitLine(lineTokens, activeSgr);
+  return lines.length ? lines : [''];
+}
 
 export function renderRailCard(title, subtitle, bodyLines, { width = 56, theme = THEMES.default, color = false, ascii = false } = {}) {
   const t = typeof theme === 'string' ? getTheme(theme) : (theme || THEMES.default);
-  const safeWidth = Math.max(20, Math.min(120, Math.floor(width)));
+  const safeWidth = Math.max(24, Math.min(120, Math.floor(width)));
+  const innerWidth = Math.max(12, safeWidth - 2);
   const tl = ascii ? '+- ' : '╭─ ';
   const vl = ascii ? '| ' : '│ ';
   const bl = ascii ? '+' : '╰';
@@ -319,12 +445,30 @@ export function renderRailCard(title, subtitle, bodyLines, { width = 56, theme =
     return t.name === 'default' ? `\x1b[2m${s}\x1b[0m` : `\x1b[${t.muted}m${s}\x1b[0m`;
   };
 
-  const subText = subtitle ? (subtitle.startsWith(' ') ? subtitle : ` ${subtitle}`) : '';
-  const headerUsed = textDisplayWidth(tl) + textDisplayWidth(title) + textDisplayWidth(subText) + 1;
+  // Reserve 3 chars for `╭─ ` + 3 chars for ` ──`.
+  const headerBudget = Math.max(4, safeWidth - textDisplayWidth(tl) - 3);
+  let shownTitle = String(title ?? '');
+  let shownSub = subtitle ? (subtitle.startsWith(' ') ? subtitle : ` ${subtitle}`) : '';
+  if (textDisplayWidth(shownTitle) + textDisplayWidth(shownSub) > headerBudget) {
+    const titleW = textDisplayWidth(shownTitle);
+    const subBudget = headerBudget - titleW;
+    if (subBudget >= 4) {
+      shownSub = truncateAnsi(shownSub, subBudget, { ascii });
+    } else {
+      shownSub = '';
+      shownTitle = truncateAnsi(shownTitle, headerBudget, { ascii });
+    }
+  }
+  const headerUsed = textDisplayWidth(tl) + textDisplayWidth(shownTitle) + textDisplayWidth(shownSub) + 1;
   const dashCount = Math.max(2, safeWidth - headerUsed);
-  const topLine = `${paintBorder(tl)}${paintTitle(title)}${paintSub(subText)} ${paintBorder(h.repeat(dashCount))}`;
+  const topLine = `${paintBorder(tl)}${paintTitle(shownTitle)}${paintSub(shownSub)} ${paintBorder(h.repeat(dashCount))}`;
   const bottomLine = paintBorder(bl + h.repeat(Math.max(1, safeWidth - 1)));
   const prefix = paintBorder(vl);
-  const middle = (Array.isArray(bodyLines) ? bodyLines : []).map(line => `${prefix}${line}`);
+  const middle = [];
+  for (const line of (Array.isArray(bodyLines) ? bodyLines : [])) {
+    for (const wrapped of wrapAnsiLine(line, innerWidth, { continuationIndent: '  ' })) {
+      middle.push(`${prefix}${wrapped}`);
+    }
+  }
   return [topLine, ...middle, bottomLine];
 }

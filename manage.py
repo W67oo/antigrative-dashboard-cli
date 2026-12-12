@@ -29,6 +29,10 @@ def main():
 
     sub.add_parser('clean-cli', help='Remove stale temporary ledger files')
 
+    p = sub.add_parser('menu-cli', help='Launch interactive arrow-key appearance & theme menu')
+    p.add_argument('--print', action='store_true', help='Print one static preview frame and exit')
+    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
+
     p = sub.add_parser('config-cli', help='Read or update shared preferences and CLI visual/runtime config')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'))
     p.add_argument('--cache-mode', choices=('avg', 'latest'))
@@ -60,6 +64,16 @@ def main():
 
     args = parser.parse_args()
     try:
+        if args.action == 'menu-cli':
+            node = shutil.which('node')
+            if not node:
+                raise RuntimeError('Node.js 20+ is required on PATH.')
+            extra = (['--print'] if args.print else []) + (['--language', args.language] if args.language else [])
+            try:
+                return subprocess.call([node, str(SOURCE / 'cli' / 'menu.mjs'), *extra])
+            except KeyboardInterrupt:
+                return 0
+
         if args.action == 'usage-cli':
             node = shutil.which('node')
             if not node:

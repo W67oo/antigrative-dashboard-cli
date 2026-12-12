@@ -20,8 +20,10 @@ Standalone **CLI-only** export of **Antigrative Dashboard** for **Antigravity CL
    - **14-day stats & model routing**: Scans up to 200 most recent `transcript.jsonl` files (sorted by `mtimeMs`, billing Claude `cache_creation_tokens`), adds a `14 days` summary row, square-root scaled `14d trend` with date range & peak, and per-conversation model routing trajectory.
 3. **Standalone HTML Dashboard (`cli/html-report.mjs`, `manage.py usage-cli --html`)**:
    - Generates a self-contained, mobile-friendly dark-mode HTML dashboard with KPI cards, 14-day & 24-hour bar charts, merged model table, quota pace cards, context composition bar, and routing trajectory.
-4. **Visual beautification engine & zero-hardcoding config (`cli/theme.mjs`, `cli/config.mjs`)**:
+4. **Visual beautification engine, full-resolution layout & interactive menu (`cli/theme.mjs`, `cli/config.mjs`, `cli/menu.mjs`)**:
    - **5 TrueColor & ANSI themes** (`tokyo` default, `catppuccin`, `emerald`, `mono`, `default`), **4 progress bar styles** (`smooth` 1/8-block default, `block`, `pill`, `dots`), **left-anchored rounded card layout** (`card` / `plain`), **4-color segmented context composition bar**, and **heat-gradient 14-day / 24h sparklines**.
+   - **Full-resolution responsive engine (32–200+ cols)**: `statusline.mjs` syncs real terminal columns to `viewport.json`, and `theme.mjs` / `report.mjs` / `hook.mjs` switch automatically between mobile narrow-card and desktop table layouts with ANSI-aware wrapping so lines never break borders.
+   - **Interactive arrow-key TUI (`python3 manage.py menu-cli`)**: Browse and switch theme, bar style, layout, and hook base color with live status-line preview using arrow keys (`↑/↓/←/→`) or `1–5`.
    - **Unified CLI config (`<dataDir>/config.json`)**: customizes theme, bar/report style, `#usage` hook base color (`auto` or ANSI SGR/named color), IANA timezone (`auto` or e.g. `Asia/Shanghai`), custom triggers, hidden status-line modules, thresholds, and scan limits via `manage.py config-cli` or `AG_PULSE_CLI_*` environment variables (keeping Desktop's `preferences.json` schema untouched).
    - **Dynamic updater source discovery**: `manage.py update-cli` resolves fork/upstream repo and branch dynamically from `git remote`, `package.json`, `config.json`, or env vars without hardcoded URLs.
 5. **Status line, ledger & lifecycle fixes (`cli/ledger.mjs`, `cli/metrics.mjs`, `cli/render.mjs`, `cli/statusline.mjs`, `cli/lifecycle.py`, `manage.py`)**:
@@ -54,6 +56,9 @@ node cli/statusline.mjs --doctor
 
 # Update from fork (preserving language / --details / hook settings)
 python3 manage.py update-cli --apply
+
+# Launch interactive arrow-key theme/bar/layout selector with live preview
+python3 manage.py menu-cli
 
 # Configure shared preferences + CLI theme, bars, hook color, timezone, and triggers
 python3 manage.py config-cli --language zh-CN --cache-mode avg --theme tokyo --bar-style smooth --report-style card

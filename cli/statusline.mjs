@@ -3,7 +3,7 @@ import { normalize, conversationKey } from './metrics.mjs';
 import { render } from './render.mjs';
 import { dataDir, load, save, update, stats } from './ledger.mjs';
 import { readStdin, debug, savedPreferences, colorEnabled, isUsageTrigger, asciiGlyphs } from './common.mjs';
-import { loadConfig } from './config.mjs';
+import { loadConfig, saveViewportWidth } from './config.mjs';
 import { THEME_NAMES, BAR_STYLES } from './theme.mjs';
 import { previewPayload, previewArgonPayload, previewStats } from './samples.mjs';
 
@@ -95,9 +95,12 @@ else if (opts) {
     let summary = isPreview ? previewStats() : null;
     if (!isPreview && !opts['no-ledger'] && !process.env.AG_PULSE_CLI_NO_LEDGER) {
       try {
+        const dir = dataDir();
+        if (Number.isInteger(payload.terminal_width) && payload.terminal_width >= 20 && payload.terminal_width <= 500) {
+          saveViewportWidth(payload.terminal_width, { dir });
+        }
         const key = conversationKey(payload.conversation_id || payload.session_id);
         if (key) {
-          const dir = dataDir();
           const { record, dirty } = update(load(dir, key), metrics, key, Date.now(), { timeZone: cfg.timezone });
           if (dirty) save(dir, record);
           summary = stats(record, Date.now(), { timeZone: cfg.timezone });
