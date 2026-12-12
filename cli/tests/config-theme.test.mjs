@@ -22,7 +22,7 @@ import {
   isValidTimezone,
   isValidColorSpec,
 } from '../config.mjs';
-import { parseStyleCommand, isHelpTrigger } from '../common.mjs';
+import { parseMenuCommand, isHelpTrigger } from '../common.mjs';
 import { dayKey, mmddKey, hourOf } from '../ledger.mjs';
 import { render, displayWidth } from '../render.mjs';
 import { normalize } from '../metrics.mjs';
@@ -288,35 +288,37 @@ print('|'.join(m._resolve_update_sources(m.Path(${JSON.stringify(dir)}), m.Path(
   }
 });
 
-test('parseStyleCommand & isHelpTrigger support short English/numeric aliases and pass through multi-word prompts', () => {
+test('parseMenuCommand & isHelpTrigger support unified #m/#menu shortcuts and leave other prompts untouched', () => {
   assert.equal(isHelpTrigger('#help'), true);
   assert.equal(isHelpTrigger('#h'), true);
   assert.equal(isHelpTrigger('#帮助'), true);
   assert.equal(isHelpTrigger('#help me fix this'), false);
 
-  assert.deepEqual(parseStyleCommand('#t'), { kind: 'theme', rawValue: null, resolved: null });
-  assert.deepEqual(parseStyleCommand('#t c'), { kind: 'theme', rawValue: 'c', resolved: 'catppuccin' });
-  assert.deepEqual(parseStyleCommand('#t 3'), { kind: 'theme', rawValue: '3', resolved: 'emerald' });
-  assert.deepEqual(parseStyleCommand('#t n'), { kind: 'theme', rawValue: 'n', resolved: '__next__' });
-  assert.deepEqual(parseStyleCommand('#t r'), { kind: 'theme', rawValue: 'r', resolved: '__reset__' });
-  assert.deepEqual(parseStyleCommand('#b 3'), { kind: 'bar', rawValue: '3', resolved: 'pill' });
-  assert.deepEqual(parseStyleCommand('#b n'), { kind: 'bar', rawValue: 'n', resolved: '__next__' });
-  assert.deepEqual(parseStyleCommand('#s 2'), { kind: 'style', rawValue: '2', resolved: 'plain' });
-  assert.deepEqual(parseStyleCommand('#s n'), { kind: 'style', rawValue: 'n', resolved: '__next__' });
-  assert.deepEqual(parseStyleCommand('#theme'), { kind: 'theme', rawValue: null, resolved: null });
-  assert.deepEqual(parseStyleCommand('＃主题 翡翠'), { kind: 'theme', rawValue: '翡翠', resolved: 'emerald' });
-  assert.deepEqual(parseStyleCommand('#theme catppuccin'), { kind: 'theme', rawValue: 'catppuccin', resolved: 'catppuccin' });
-  assert.deepEqual(parseStyleCommand('#theme reset'), { kind: 'theme', rawValue: 'reset', resolved: '__reset__' });
-  assert.deepEqual(parseStyleCommand('#bar 胶囊'), { kind: 'bar', rawValue: '胶囊', resolved: 'pill' });
-  assert.deepEqual(parseStyleCommand('#style 简洁'), { kind: 'style', rawValue: '简洁', resolved: 'plain' });
-  assert.deepEqual(parseStyleCommand('#theme nonexistent'), { kind: 'theme', rawValue: 'nonexistent', resolved: '__invalid__' });
-  assert.equal(parseStyleCommand('#theme is a CSS variable'), null);
-  assert.equal(parseStyleCommand('#t hello world'), null);
-  assert.equal(parseStyleCommand('hello world'), null);
+  assert.deepEqual(parseMenuCommand('#m'), { kind: 'menu', rawValue: null, resolved: null });
+  assert.deepEqual(parseMenuCommand('#menu'), { kind: 'menu', rawValue: null, resolved: null });
+  assert.deepEqual(parseMenuCommand('#m 2'), { kind: 'theme', rawValue: '2', resolved: 'catppuccin' });
+  assert.deepEqual(parseMenuCommand('#m catppuccin'), { kind: 'theme', rawValue: 'catppuccin', resolved: 'catppuccin' });
+  assert.deepEqual(parseMenuCommand('#m t'), { kind: 'theme', rawValue: 't', resolved: '__next__' });
+  assert.deepEqual(parseMenuCommand('#m t 3'), { kind: 'theme', rawValue: '3', resolved: 'emerald' });
+  assert.deepEqual(parseMenuCommand('#m b'), { kind: 'bar', rawValue: 'b', resolved: '__next__' });
+  assert.deepEqual(parseMenuCommand('#m b 3'), { kind: 'bar', rawValue: '3', resolved: 'pill' });
+  assert.deepEqual(parseMenuCommand('#m pill'), { kind: 'bar', rawValue: 'pill', resolved: 'pill' });
+  assert.deepEqual(parseMenuCommand('#m s'), { kind: 'style', rawValue: 's', resolved: '__next__' });
+  assert.deepEqual(parseMenuCommand('#m s 2'), { kind: 'style', rawValue: '2', resolved: 'plain' });
+  assert.deepEqual(parseMenuCommand('#m plain'), { kind: 'style', rawValue: 'plain', resolved: 'plain' });
+  assert.deepEqual(parseMenuCommand('#m r'), { kind: 'reset', rawValue: 'r', resolved: '__reset__' });
+  assert.deepEqual(parseMenuCommand('#m reset'), { kind: 'reset', rawValue: 'reset', resolved: '__reset__' });
+  assert.deepEqual(parseMenuCommand('#m invalid'), { kind: 'menu', rawValue: 'invalid', resolved: '__invalid__' });
+
+  assert.equal(parseMenuCommand('#t'), null);
+  assert.equal(parseMenuCommand('#bar'), null);
+  assert.equal(parseMenuCommand('#s'), null);
+  assert.equal(parseMenuCommand('#m foo bar'), null);
+  assert.equal(parseMenuCommand('#menu please help me'), null);
 });
 
-test('hook.mjs handles #help/#h and switches theme/barStyle/reportStyle via short English aliases', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pulse-style-hook-'));
+test('hook.mjs handles #help/#h and unified #m/#menu switching cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-menu-hook-'));
   try {
     const env = { ...process.env, TERM: 'xterm-256color', AG_PULSE_CLI_DATA: dir };
     delete env.NO_COLOR;
@@ -325,51 +327,53 @@ test('hook.mjs handles #help/#h and switches theme/barStyle/reportStyle via shor
     delete env.AG_PULSE_CLI_REPORT_STYLE;
 
     const runHook = (lastUserInput, extraEnv = {}) => spawnSync(process.execPath, [hookScript], {
-      input: JSON.stringify({ conversationId: 'conv-style', lastUserInput }),
+      input: JSON.stringify({ conversationId: 'conv-menu', lastUserInput }),
       encoding: 'utf8',
       env: { ...env, ...extraEnv },
     });
 
-    // 1. #help & #h show quick reference; #help me passes through
+    // 1. #help & #h list the 3 unified commands; #help me passes through
     const helpOut = JSON.parse(runHook('#h').stdout);
     const helpMsg = strip(helpOut.injectSteps?.[0]?.errorMessage?.userMessage || '');
-    assert.match(helpMsg, /#t \/ #theme/);
-    assert.match(helpMsg, /#b \/ #bar/);
+    assert.match(helpMsg, /## \/ #u \/ #usage/);
+    assert.match(helpMsg, /#m \/ #menu/);
     assert.match(helpMsg, /#h \/ #help/);
     assert.equal(runHook('#help me please').stdout.trim(), '{}');
 
-    // 2. Bare #t lists themes with numeric/letter tags
-    const listOut = JSON.parse(runHook('#t').stdout);
-    const listMsg = strip(listOut.injectSteps?.[0]?.errorMessage?.userMessage || '');
-    assert.match(listMsg, /\[1\/t\] tokyo/);
-    assert.match(listMsg, /\[2\/c\] catppuccin/);
+    // 2. Old separate commands (#t, #bar, #s) now pass through untouched
+    assert.equal(runHook('#t').stdout.trim(), '{}');
+    assert.equal(runHook('#bar').stdout.trim(), '{}');
+    assert.equal(runHook('#s').stdout.trim(), '{}');
 
-    // 3. Switch via #t c -> catppuccin, then #t n -> emerald
-    const catOut = JSON.parse(runHook('#t c').stdout);
+    // 3. Bare #m renders menu with numbered themes
+    const menuOut = JSON.parse(runHook('#m').stdout);
+    const menuMsg = strip(menuOut.injectSteps?.[0]?.errorMessage?.userMessage || '');
+    assert.match(menuMsg, /\[1\] tokyo/);
+    assert.match(menuMsg, /\[2\] catppuccin/);
+
+    // 4. Switch via #m 2 -> catppuccin, then #m t -> cycles to emerald
+    const catOut = JSON.parse(runHook('#m 2').stdout);
     const catMsg = catOut.injectSteps?.[0]?.errorMessage?.userMessage || '';
     assert.match(catMsg, /\x1b\[1;38;2;166;227;161m/);
     assert.equal(loadConfig({ dir, env }).theme, 'catppuccin');
 
-    runHook('#t n');
+    runHook('#m t');
     assert.equal(loadConfig({ dir, env }).theme, 'emerald');
 
-    // 4. Short #b and #s commands
-    runHook('#b 3');
-    runHook('#s 2');
+    // 5. Switch bar & layout via #m b 3 and #m s 2
+    runHook('#m b 3');
+    runHook('#m s 2');
     const updated = loadConfig({ dir, env });
     assert.equal(updated.barStyle, 'pill');
     assert.equal(updated.reportStyle, 'plain');
 
-    // 5. ASCII mode on #help emits zero risky Unicode chars
+    // 6. ASCII mode on #help emits zero risky Unicode chars
     const asciiHelp = JSON.parse(runHook('#help', { AG_PULSE_CLI_GLYPHS: 'ascii' }).stdout);
     const asciiHelpMsg = strip(asciiHelp.injectSteps?.[0]?.errorMessage?.userMessage || '');
     assert.doesNotMatch(asciiHelpMsg, /[╭╮╰╯│─█░▁-▉▰▱○▸◈⚡◷→–✓×]/);
 
-    // 6. Multi-word prompt passes through untouched
-    assert.equal(runHook('#t hello world').stdout.trim(), '{}');
-
-    // 7. #t r resets defaults
-    runHook('#t r');
+    // 7. #m r resets defaults
+    runHook('#m r');
     const resetCfg = loadConfig({ dir, env });
     assert.equal(resetCfg.theme, 'tokyo');
     assert.equal(resetCfg.barStyle, 'smooth');

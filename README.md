@@ -70,11 +70,9 @@ python3 manage.py usage-cli --html
 python3 manage.py usage-cli --watch
 ```
 
-Reopen `agy` to load the updated `statusLine`. Inside `agy` (all answered locally without calling the model or consuming quota):
-- `#usage` / `#u` / `##`: Show local usage details, routing trajectory, and quota pace.
-- `#t` / `#theme`: Preview themes or switch immediately (`#t 1-5`, `#t t/c/e/m/d`, `#t n` next, `#t r` reset).
-- `#b` / `#bar`: Switch progress bar (`#b 1-4`, `#b s/b/p/d`, `#b n` next).
-- `#s` / `#style`: Switch report layout (`#s 1-2`, `#s c/p`, `#s n` next).
+Reopen `agy` to load the updated `statusLine`. Inside `agy` (3 local commands, zero model calls or quota):
+- `##` / `#u` / `#usage`: Show local usage details, routing trajectory, and quota pace.
+- `#m` / `#menu`: Open unified appearance menu — `#m 1-5` switch theme, `#m t/b/s` cycle theme/bar/layout, `#m b <1-4>` or `#m s <1-2>` pick style, `#m r` reset.
 - `#h` / `#help`: Show quick command reference.
 
 ## Disable or Uninstall

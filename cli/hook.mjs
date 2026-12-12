@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// agy PreInvocation hook. Handles local #usage (#u, #用量, ##), #help (#h),
-// and instant #theme (#t), #bar (#b), #style (#s) switching without
-// calling the model or consuming quota.
+// agy PreInvocation hook. Handles 3 local zero-quota commands:
+//   ## / #u / #usage  -> usage details, routing & quotas
+//   #m / #menu        -> unified appearance menu (theme, bar, layout)
+//   #h / #help        -> quick command reference
 import {
   isUsageTrigger,
   isHelpTrigger,
-  parseStyleCommand,
+  parseMenuCommand,
   readStdin,
   debug,
   fromCli,
@@ -18,7 +19,6 @@ import { loadConfig, saveConfig, resetConfig, resolveHookColor } from './config.
 import { THEMES, getTheme, renderBarStrings, renderRailCard } from './theme.mjs';
 
 const THEME_ORDER = ['tokyo', 'catppuccin', 'emerald', 'mono', 'default'];
-const THEME_KEYS = { tokyo: 't', catppuccin: 'c', emerald: 'e', mono: 'm', default: 'd' };
 const BAR_ORDER = ['smooth', 'block', 'pill', 'dots'];
 const STYLE_ORDER = ['card', 'plain'];
 
@@ -30,67 +30,61 @@ const applyHookBaseColor = (text, code) => text
   .map(line => `\x1b[${code}m${line}\x1b[0m`)
   .join('\n');
 
-const STYLE_LABELS = {
+const MENU_LABELS = {
   en: {
-    title: 'Appearance Settings',
+    title: 'Appearance Menu',
     switchedTheme: v => `✓ Switched theme to ${v}`,
     switchedBar: v => `✓ Switched bar style to ${v}`,
     switchedStyle: v => `✓ Switched report style to ${v}`,
     resetDone: '✓ Appearance reset to defaults (tokyo / smooth / card)',
-    invalid: (v, opts) => `× Unknown option "${v}". Valid: ${opts}`,
+    invalid: (v, opts) => `× Unknown option "${v}". Try: ${opts}`,
     liveTip: 'Status line updates on next refresh without restarting agy.',
     current: 'Current',
-    themes: 'Themes',
-    bars: 'Bars',
-    reports: 'Layout',
-    commands: 'Quick: #t 1-5/n/r · #b 1-4/n · #s 1-2/n · #h',
+    themes: 'Themes (#m 1-5 | #m t)',
+    bars: 'Bars (#m b <1-4|n>)',
+    reports: 'Layout (#m s <1-2|n>)',
+    commands: 'Quick: #m 1-5 theme · #m t/b/s cycle · #m b/s <n> · #m r reset',
     helpTitle: 'Quick Commands',
     helpUsage: 'Usage details, routing & quotas',
-    helpTheme: 'Theme (1-5 / t,c,e,m,d / n next / r reset)',
-    helpBar: 'Bar style (1-4 / s,b,p,d / n next)',
-    helpStyle: 'Layout (1-2 / c,p / n next)',
+    helpMenu: 'Appearance menu (1-5 theme · t/b/s cycle · b/s <n> · r reset)',
     helpCmd: 'Show this quick reference',
     helpFooter: 'All handled locally — no model call or quota consumed.',
   },
   'zh-CN': {
-    title: '外观主题设置',
+    title: '外观菜单',
     switchedTheme: v => `✓ 已切换主题为 ${v}`,
     switchedBar: v => `✓ 已切换进度条样式为 ${v}`,
     switchedStyle: v => `✓ 已切换报告排版为 ${v}`,
     resetDone: '✓ 已恢复默认外观（tokyo / smooth / card）',
-    invalid: (v, opts) => `× 未识别的选项 "${v}"，可选值：${opts}`,
+    invalid: (v, opts) => `× 未识别的选项 "${v}"，可选：${opts}`,
     liveTip: '无需重启 agy，状态栏下次刷新即刻生效。',
     current: '当前配置',
-    themes: '主题预览',
-    bars: '进度条',
-    reports: '排版样式',
-    commands: '快捷命令: #t 1-5/n/r · #b 1-4/n · #s 1-2/n · #h',
+    themes: '主题 (#m 1-5 | #m t)',
+    bars: '进度条 (#m b 1-4)',
+    reports: '排版 (#m s 1-2)',
+    commands: '快捷: #m 1-5 切主题 · #m t/b/s 轮换 · #m b/s <编号> · #m r 重置',
     helpTitle: '快捷命令速查',
     helpUsage: '本地用量统计、模型路由与额度',
-    helpTheme: '切换主题 (1-5 / t,c,e,m,d / n 下一个 / r 重置)',
-    helpBar: '进度条 (1-4 / s,b,p,d / n 下一个)',
-    helpStyle: '报告排版 (1-2 / c,p / n 下一个)',
+    helpMenu: '外观菜单 (1-5 主题 · t/b/s 轮换 · b/s <编号> · r 重置)',
     helpCmd: '显示本速查帮助',
     helpFooter: '以上均由本地 Hook 即时响应，不调用模型、不消耗额度。',
   },
   'zh-TW': {
-    title: '外觀主題設定',
+    title: '外觀選單',
     switchedTheme: v => `✓ 已切換主題為 ${v}`,
     switchedBar: v => `✓ 已切換進度條樣式為 ${v}`,
     switchedStyle: v => `✓ 已切換報告排版為 ${v}`,
     resetDone: '✓ 已恢復預設外觀（tokyo / smooth / card）',
-    invalid: (v, opts) => `× 無法識別的選項 "${v}"，可選值：${opts}`,
+    invalid: (v, opts) => `× 無法識別的選項 "${v}"，可選：${opts}`,
     liveTip: '無需重啟 agy，狀態列下次重新整理即刻生效。',
     current: '目前設定',
-    themes: '主題預覽',
-    bars: '進度條',
-    reports: '排版樣式',
-    commands: '快捷指令: #t 1-5/n/r · #b 1-4/n · #s 1-2/n · #h',
+    themes: '主題 (#m 1-5 | #m t)',
+    bars: '進度條 (#m b 1-4)',
+    reports: '排版 (#m s 1-2)',
+    commands: '快捷: #m 1-5 切主題 · #m t/b/s 輪換 · #m b/s <編號> · #m r 重置',
     helpTitle: '快捷指令速查',
     helpUsage: '本機用量統計、模型路由與配額',
-    helpTheme: '切換主題 (1-5 / t,c,e,m,d / n 下一個 / r 重置)',
-    helpBar: '進度條 (1-4 / s,b,p,d / n 下一個)',
-    helpStyle: '報告排版 (1-2 / c,p / n 下一個)',
+    helpMenu: '外觀選單 (1-5 主題 · t/b/s 輪換 · b/s <編號> · r 重置)',
     helpCmd: '顯示本速查說明',
     helpFooter: '以上皆由本機 Hook 即時回應，不呼叫模型、不消耗配額。',
   },
@@ -101,8 +95,8 @@ function nextInCycle(order, current) {
   return order[(idx + 1) % order.length];
 }
 
-function renderStyleReply(cmd, active, { language = 'en', color = false, ascii = false } = {}) {
-  const l = STYLE_LABELS[language] || STYLE_LABELS.en;
+function renderMenuReply(cmd, active, { language = 'en', color = false, ascii = false } = {}) {
+  const l = MENU_LABELS[language] || MENU_LABELS.en;
   const t = getTheme(active.theme);
   const isDefault = t.name === 'default';
   const baseText = isDefault ? '39' : t.text;
@@ -114,9 +108,9 @@ function renderStyleReply(cmd, active, { language = 'en', color = false, ascii =
     body.push(paint(l.resetDone, t.good, true));
     body.push(muted(l.liveTip));
   } else if (cmd.resolved === '__invalid__') {
-    const valid = cmd.kind === 'theme' ? [...THEME_ORDER, 'n', 'r'].join(', ')
-      : cmd.kind === 'bar' ? [...BAR_ORDER, 'n'].join(', ')
-      : [...STYLE_ORDER, 'n'].join(', ');
+    const valid = cmd.kind === 'bar' ? [...BAR_ORDER, '1-4', 'n'].join(', ')
+      : cmd.kind === 'style' ? [...STYLE_ORDER, '1-2', 'n'].join(', ')
+      : [...THEME_ORDER, '1-5', 't/b/s', 'r'].join(', ');
     body.push(paint(l.invalid(cmd.rawValue, valid), t.danger, true));
   } else if (cmd.resolved) {
     const msg = cmd.kind === 'theme' ? l.switchedTheme(active.theme)
@@ -133,11 +127,10 @@ function renderStyleReply(cmd, active, { language = 'en', color = false, ascii =
     const pal = THEMES[name];
     const isActive = name === active.theme;
     const mark = isActive ? paint(ascii ? '*' : '●', pal.good, true) : muted(ascii ? 'o' : '○');
-    const tag = `[${idx + 1}/${THEME_KEYS[name]}]`;
     const padName = name.padEnd(11, ' ');
     const { filled, empty } = renderBarStrings(68, 8, { style: active.barStyle, ascii });
     const bar = `${filled ? paint(filled, pal.accent) : ''}${empty ? muted(empty) : ''}`;
-    body.push(`  ${mark} ${muted(tag)} ${paint(padName, pal.primary, isActive)} ${bar}`);
+    body.push(`  ${mark} ${muted(`[${idx + 1}]`)} ${paint(padName, pal.primary, isActive)} ${bar}`);
   });
 
   const barChoices = BAR_ORDER.map((s, i) => s === active.barStyle ? paint(`[${i + 1}:${s}]`, t.accent, true) : muted(`${i + 1}:${s}`)).join(' · ');
@@ -149,7 +142,7 @@ function renderStyleReply(cmd, active, { language = 'en', color = false, ascii =
 
   let lines;
   if (active.reportStyle === 'card') {
-    lines = renderRailCard(l.title, ` · ${active.theme}`, body, { width: 58, theme: t, color, ascii });
+    lines = renderRailCard(l.title, ` · ${active.theme}`, body, { width: 62, theme: t, color, ascii });
   } else {
     lines = [paint(`Antigrative Dashboard · ${l.title}`, t.primary, true), muted('-'.repeat(44)), ...body];
   }
@@ -158,7 +151,7 @@ function renderStyleReply(cmd, active, { language = 'en', color = false, ascii =
 }
 
 function renderHelpReply(active, { language = 'en', color = false, ascii = false } = {}) {
-  const l = STYLE_LABELS[language] || STYLE_LABELS.en;
+  const l = MENU_LABELS[language] || MENU_LABELS.en;
   const t = getTheme(active.theme);
   const isDefault = t.name === 'default';
   const baseText = isDefault ? '39' : t.text;
@@ -168,9 +161,7 @@ function renderHelpReply(active, { language = 'en', color = false, ascii = false
   const row = (cmdText, desc) => `  ${paint(cmdText.padEnd(18, ' '), t.accent, true)}${desc}`;
   const body = [
     row('## / #u / #usage', l.helpUsage),
-    row('#t / #theme', l.helpTheme),
-    row('#b / #bar', l.helpBar),
-    row('#s / #style', l.helpStyle),
+    row('#m / #menu', l.helpMenu),
     row('#h / #help', l.helpCmd),
     '',
     `${muted(l.current + ': ')}${paint(active.theme, t.primary, true)} · ${paint(active.barStyle, t.accent)} · ${paint(active.reportStyle, t.cache)} · ${muted(`tz=${active.timezone}`)}`,
@@ -179,7 +170,7 @@ function renderHelpReply(active, { language = 'en', color = false, ascii = false
 
   let lines;
   if (active.reportStyle === 'card') {
-    lines = renderRailCard(l.helpTitle, ' · Antigrative Dashboard', body, { width: 60, theme: t, color, ascii });
+    lines = renderRailCard(l.helpTitle, ' · Antigrative Dashboard', body, { width: 62, theme: t, color, ascii });
   } else {
     lines = [paint(`Antigrative Dashboard · ${l.helpTitle}`, t.primary, true), muted('-'.repeat(44)), ...body];
   }
@@ -223,43 +214,43 @@ if (!payload || typeof payload !== 'object' || !fromCli(payload)) {
     }
   } catch {
     debug('help');
-    text = 'Antigrative Dashboard: ## · #t · #b · #s · #h';
+    text = 'Antigrative Dashboard: ## · #m · #h';
   }
   respond({ injectSteps: [{ errorMessage: { userMessage: text } }], terminationBehavior: 'terminate' });
 } else {
-  const styleCmd = parseStyleCommand(payload.lastUserInput);
-  if (!styleCmd) {
+  const menuCmd = parseMenuCommand(payload.lastUserInput);
+  if (!menuCmd) {
     respond({});
   } else {
     let text;
     try {
       let active = config;
-      if (styleCmd.resolved && styleCmd.resolved !== '__invalid__') {
-        if (styleCmd.resolved === '__reset__') {
+      if (menuCmd.resolved && menuCmd.resolved !== '__invalid__') {
+        if (menuCmd.resolved === '__reset__') {
           active = resetConfig();
-        } else if (styleCmd.resolved === '__next__') {
-          if (styleCmd.kind === 'theme') active = saveConfig({ theme: nextInCycle(THEME_ORDER, config.theme) });
-          else if (styleCmd.kind === 'bar') active = saveConfig({ barStyle: nextInCycle(BAR_ORDER, config.barStyle) });
-          else if (styleCmd.kind === 'style') active = saveConfig({ reportStyle: nextInCycle(STYLE_ORDER, config.reportStyle) });
-        } else if (styleCmd.kind === 'theme') {
-          active = saveConfig({ theme: styleCmd.resolved });
-        } else if (styleCmd.kind === 'bar') {
-          active = saveConfig({ barStyle: styleCmd.resolved });
-        } else if (styleCmd.kind === 'style') {
-          active = saveConfig({ reportStyle: styleCmd.resolved });
+        } else if (menuCmd.resolved === '__next__') {
+          if (menuCmd.kind === 'theme') active = saveConfig({ theme: nextInCycle(THEME_ORDER, config.theme) });
+          else if (menuCmd.kind === 'bar') active = saveConfig({ barStyle: nextInCycle(BAR_ORDER, config.barStyle) });
+          else if (menuCmd.kind === 'style') active = saveConfig({ reportStyle: nextInCycle(STYLE_ORDER, config.reportStyle) });
+        } else if (menuCmd.kind === 'theme') {
+          active = saveConfig({ theme: menuCmd.resolved });
+        } else if (menuCmd.kind === 'bar') {
+          active = saveConfig({ barStyle: menuCmd.resolved });
+        } else if (menuCmd.kind === 'style') {
+          active = saveConfig({ reportStyle: menuCmd.resolved });
         }
       }
       const color = colorEnabled();
       const ascii = asciiGlyphs();
       const language = await savedLanguage() || 'en';
-      text = renderStyleReply(styleCmd, active, { language, color, ascii });
+      text = renderMenuReply(menuCmd, active, { language, color, ascii });
       if (color) {
         const baseCode = resolveHookColor(active.hookBaseColor, getTheme(active.theme));
         if (baseCode !== '39') text = applyHookBaseColor(text, baseCode);
       }
     } catch {
-      debug('style');
-      text = 'Antigrative Dashboard: style update unavailable · 主题切换暂不可用';
+      debug('menu');
+      text = 'Antigrative Dashboard: menu update unavailable · 外观切换暂不可用';
     }
     respond({ injectSteps: [{ errorMessage: { userMessage: text } }], terminationBehavior: 'terminate' });
   }

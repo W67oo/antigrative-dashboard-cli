@@ -52,48 +52,60 @@ export function isHelpTrigger(text) {
   return /^#(?:help|h|帮助)$/i.test(text.normalize('NFKC').trim());
 }
 
-const STYLE_ALIASES = {
-  theme: {
-    '1': 'tokyo', t: 'tokyo', tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
-    '2': 'catppuccin', c: 'catppuccin', catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
-    '3': 'emerald', e: 'emerald', emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
-    '4': 'mono', m: 'mono', mono: 'mono', '极简': 'mono', '黑白': 'mono',
-    '5': 'default', d: 'default', default: 'default', '默认': 'default', '经典': 'default',
-    n: '__next__', next: '__next__', '+': '__next__',
-    '0': '__reset__', r: '__reset__', reset: '__reset__', '重置': '__reset__',
-  },
-  bar: {
-    '1': 'smooth', s: 'smooth', smooth: 'smooth', '平滑': 'smooth',
-    '2': 'block', b: 'block', block: 'block', '方块': 'block',
-    '3': 'pill', p: 'pill', pill: 'pill', '胶囊': 'pill',
-    '4': 'dots', d: 'dots', dots: 'dots', '圆点': 'dots',
-    n: '__next__', next: '__next__', '+': '__next__',
-  },
-  style: {
-    '1': 'card', c: 'card', card: 'card', '卡片': 'card',
-    '2': 'plain', p: 'plain', plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
-    n: '__next__', next: '__next__', '+': '__next__',
-  },
+const THEME_ALIASES = {
+  '1': 'tokyo', t: 'tokyo', tokyo: 'tokyo', '霓虹': 'tokyo', '东京': 'tokyo',
+  '2': 'catppuccin', c: 'catppuccin', catppuccin: 'catppuccin', '粉彩': 'catppuccin', '猫': 'catppuccin',
+  '3': 'emerald', e: 'emerald', emerald: 'emerald', '翡翠': 'emerald', '绿': 'emerald',
+  '4': 'mono', m: 'mono', mono: 'mono', '极简': 'mono', '黑白': 'mono',
+  '5': 'default', d: 'default', default: 'default', '默认': 'default', '经典': 'default',
+  n: '__next__', next: '__next__', '+': '__next__',
+  '0': '__reset__', r: '__reset__', reset: '__reset__', '重置': '__reset__',
 };
 
-export function parseStyleCommand(text) {
+const BAR_ALIASES = {
+  '1': 'smooth', s: 'smooth', smooth: 'smooth', '平滑': 'smooth',
+  '2': 'block', b: 'block', block: 'block', '方块': 'block',
+  '3': 'pill', p: 'pill', pill: 'pill', '胶囊': 'pill',
+  '4': 'dots', d: 'dots', dots: 'dots', '圆点': 'dots',
+  n: '__next__', next: '__next__', '+': '__next__',
+};
+
+const STYLE_ALIASES = {
+  '1': 'card', c: 'card', card: 'card', '卡片': 'card',
+  '2': 'plain', p: 'plain', plain: 'plain', '简洁': 'plain', '纯文本': 'plain',
+  n: '__next__', next: '__next__', '+': '__next__',
+};
+
+const DIRECT_BAR_ONLY = { smooth: 'smooth', block: 'block', pill: 'pill', dots: 'dots', '平滑': 'smooth', '方块': 'block', '胶囊': 'pill', '圆点': 'dots' };
+const DIRECT_STYLE_ONLY = { card: 'card', plain: 'plain', '卡片': 'card', '简洁': 'plain', '纯文本': 'plain' };
+
+export function parseMenuCommand(text) {
   if (typeof text !== 'string' || text.length > 40) return null;
   const normalized = text.normalize('NFKC').trim();
-  let match = normalized.match(/^#(?:t|theme|主题)(?:\s+(\S+))?$/i);
-  let kind = 'theme';
-  if (!match) {
-    match = normalized.match(/^#(?:b|bar|进度条)(?:\s+(\S+))?$/i);
-    kind = 'bar';
-  }
-  if (!match) {
-    match = normalized.match(/^#(?:s|style|样式)(?:\s+(\S+))?$/i);
-    kind = 'style';
-  }
+  const match = normalized.match(/^#(?:m|menu|菜单)(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
   if (!match) return null;
-  const rawValue = match[1] || null;
-  if (!rawValue) return { kind, rawValue: null, resolved: null };
-  const resolved = STYLE_ALIASES[kind][rawValue.toLowerCase()] || '__invalid__';
-  return { kind, rawValue, resolved };
+
+  const arg1 = match[1] || null;
+  const arg2 = match[2] || null;
+  if (!arg1) return { kind: 'menu', rawValue: null, resolved: null };
+
+  const a1 = arg1.toLowerCase();
+  if (!arg2) {
+    if (['0', 'r', 'reset', '重置'].includes(a1)) return { kind: 'reset', rawValue: arg1, resolved: '__reset__' };
+    if (['t', 'theme', '主题'].includes(a1)) return { kind: 'theme', rawValue: arg1, resolved: '__next__' };
+    if (['b', 'bar', '进度条'].includes(a1)) return { kind: 'bar', rawValue: arg1, resolved: '__next__' };
+    if (['s', 'style', '样式'].includes(a1)) return { kind: 'style', rawValue: arg1, resolved: '__next__' };
+    if (Object.hasOwn(THEME_ALIASES, a1)) return { kind: 'theme', rawValue: arg1, resolved: THEME_ALIASES[a1] };
+    if (Object.hasOwn(DIRECT_BAR_ONLY, a1)) return { kind: 'bar', rawValue: arg1, resolved: DIRECT_BAR_ONLY[a1] };
+    if (Object.hasOwn(DIRECT_STYLE_ONLY, a1)) return { kind: 'style', rawValue: arg1, resolved: DIRECT_STYLE_ONLY[a1] };
+    return { kind: 'menu', rawValue: arg1, resolved: '__invalid__' };
+  }
+
+  const a2 = arg2.toLowerCase();
+  if (['t', 'theme', '主题'].includes(a1)) return { kind: 'theme', rawValue: arg2, resolved: THEME_ALIASES[a2] || '__invalid__' };
+  if (['b', 'bar', '进度条'].includes(a1)) return { kind: 'bar', rawValue: arg2, resolved: BAR_ALIASES[a2] || '__invalid__' };
+  if (['s', 'style', '样式'].includes(a1)) return { kind: 'style', rawValue: arg2, resolved: STYLE_ALIASES[a2] || '__invalid__' };
+  return null;
 }
 
 // The global hooks file is shared with the desktop App; only CLI conversations
